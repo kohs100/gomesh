@@ -19,16 +19,21 @@ import (
 )
 
 const (
-	fwdProtocol        = "/gomesh/fwd/1"
-	fwdInProtocol      = "/gomesh/fwd-in/1"
-	maxRelayHops       = 2
-	forwardHopTimeout  = time.Second
-	targetNotConnected = "TARGET_NOT_CONNECTED"
-	nextNotConnected   = "NEXT_HOP_NOT_CONNECTED"
-	relayOverloaded    = "RELAY_OVERLOADED"
-	relayDenied        = "RELAY_POLICY_DENIED"
-	noRoute            = "NO_ROUTE"
-	handshakeTimeout   = "HANDSHAKE_TIMEOUT"
+	fwdProtocol   = "/gomesh/fwd/1"
+	fwdInProtocol = "/gomesh/fwd-in/1"
+	// protocolMaxRelays only rejects malformed requests: loops, relay
+	// limits and the setup deadline already bound what a path can cost a
+	// relay. How long a path to use is the sender's choice
+	// (forwarding.max_relay_hops).
+	protocolMaxRelays   = 8
+	defaultMaxRelayHops = 3
+	forwardHopTimeout   = time.Second
+	targetNotConnected  = "TARGET_NOT_CONNECTED"
+	nextNotConnected    = "NEXT_HOP_NOT_CONNECTED"
+	relayOverloaded     = "RELAY_OVERLOADED"
+	relayDenied         = "RELAY_POLICY_DENIED"
+	noRoute             = "NO_ROUTE"
+	handshakeTimeout    = "HANDSHAKE_TIMEOUT"
 )
 
 type forwardHeader struct {
@@ -51,6 +56,7 @@ func (c streamConn) RemoteAddr() net.Addr { return &net.TCPAddr{} }
 type encryptedStream struct {
 	sec.SecureConn
 	stream network.Stream
+	relays int // path length, for the sending side's route counters
 }
 
 func (s encryptedStream) Reset() error { return s.stream.Reset() }
@@ -60,11 +66,8 @@ func (s encryptedStream) CloseWrite() error { return s.stream.CloseWrite() }
 
 func (n *Node) openForward(ctx context.Context, target peer.ID, class string, proto protocol.ID) (sessionStream, func(), error) {
 	r := n.registry.Snapshot()
-	if r.IsRelay(target) {
-		return n.openBootstrap(ctx, target, class, proto)
-	}
-	relays := r.Relays()
-	relays = slices.DeleteFunc(relays, func(id peer.ID) bool {
+	maxHops := n.config.Forwarding.MaxRelayHops
+	relays := slices.DeleteFunc(r.Relays(), func(id peer.ID) bool {
 		return id == n.host.ID() || id == target || !r.AllowsRelay(class, id)
 	})
 	firstHops := slices.DeleteFunc(slices.Clone(relays), func(id peer.ID) bool {
@@ -75,15 +78,14 @@ func (n *Node) openForward(ctx context.Context, target peer.ID, class string, pr
 	t.discoveryMu.Lock()
 	cached := t.goodPaths[key]
 	t.discoveryMu.Unlock()
-	seen := make(map[[maxRelayHops]peer.ID]bool)
+	seen := make(map[string]bool)
 	var attempts int
 	var lastErr error = sessionError(noRoute)
 	try := func(path []peer.ID) (sessionStream, func(), bool) {
-		if n.bestDirect(path[0]) == nil || ctx.Err() != nil || attempts >= 32 {
+		if len(path) == 0 || len(path) > maxHops || n.bestDirect(path[0]) == nil || ctx.Err() != nil || attempts >= 32 {
 			return nil, nil, false
 		}
-		var pathKey [maxRelayHops]peer.ID
-		copy(pathKey[:], path)
+		pathKey := fmt.Sprint(path)
 		if seen[pathKey] {
 			return nil, nil, false
 		}
@@ -108,7 +110,6 @@ func (n *Node) openForward(ctx context.Context, target peer.ID, class string, pr
 			t.goodPaths[key] = cachedPath{slices.Clone(path), time.Now().Add(discoveryTTL)}
 		}
 		t.discoveryMu.Unlock()
-		n.observability.routes[len(path)].Add(1)
 		return stream, release, true
 	}
 	if len(cached.relays) != 0 && time.Now().Before(cached.expires) {
@@ -123,8 +124,15 @@ func (n *Node) openForward(ctx context.Context, target peer.ID, class string, pr
 		}
 		t.discoveryMu.Unlock()
 	}
-	hints := n.discover(ctx)
-	for path := range candidatePaths(hints.paths(target, firstHops, relays), firstHops, relays) {
+	for path := range n.walkPaths(ctx, target, class, maxHops) {
+		if stream, release, ok := try(path); ok {
+			return stream, release, nil
+		}
+		if ctx.Err() != nil || attempts >= 32 {
+			break
+		}
+	}
+	for path := range blindPaths(firstHops, relays, maxHops) {
 		if ctx.Err() != nil || attempts >= 32 {
 			break
 		}
@@ -135,17 +143,18 @@ func (n *Node) openForward(ctx context.Context, target peer.ID, class string, pr
 	return nil, nil, fmt.Errorf("forward to %s: %w", target, errors.Join(lastErr, ctx.Err()))
 }
 
-func candidatePaths(hints [][]peer.ID, firstHops, relays []peer.ID) iter.Seq[[]peer.ID] {
+// blindPaths are tried when the relay walk found nothing that works (for
+// example a relay refused its status query): every connected relay, then
+// every connected relay followed by one more.
+func blindPaths(firstHops, relays []peer.ID, maxHops int) iter.Seq[[]peer.ID] {
 	return func(yield func([]peer.ID) bool) {
-		for _, path := range hints {
-			if !yield(path) {
-				return
-			}
-		}
 		for _, first := range firstHops {
 			if !yield([]peer.ID{first}) {
 				return
 			}
+		}
+		if maxHops < 2 {
+			return
 		}
 		for _, first := range firstHops {
 			for _, second := range relays {
@@ -211,7 +220,7 @@ func (n *Node) forwardPath(ctx context.Context, target peer.ID, class string, pa
 		return nil, nil, err
 	}
 	success = true
-	return encryptedStream{SecureConn: channel, stream: s}, release, nil
+	return encryptedStream{SecureConn: channel, stream: s, relays: len(path)}, release, nil
 }
 
 func readForwardReply(s network.Stream) error {
@@ -226,7 +235,7 @@ func readForwardReply(s network.Stream) error {
 }
 
 func validForwardPath(r *registry.Registry, h forwardHeader, path []peer.ID) bool {
-	if !r.HasPeer(h.Source) || !r.HasPeer(h.Target) || h.Source == h.Target || len(path) == 0 || len(path) > maxRelayHops {
+	if !r.HasPeer(h.Source) || !r.HasPeer(h.Target) || h.Source == h.Target || len(path) == 0 || len(path) > protocolMaxRelays {
 		return false
 	}
 	for i, id := range path {
@@ -259,7 +268,7 @@ func (n *Node) forwardStream(s network.Stream) {
 		return
 	}
 	var h forwardHeader
-	if readHeader(s, &h) != nil || len(h.Past)+len(h.Hops) >= maxRelayHops {
+	if readHeader(s, &h) != nil || len(h.Past)+len(h.Hops) >= protocolMaxRelays {
 		s.Reset()
 		return
 	}
@@ -393,7 +402,16 @@ func (n *Node) acceptForward(ctx context.Context, s network.Stream, h forwardHea
 	}
 	stream := encryptedStream{SecureConn: channel, stream: s}
 	var kind sessionKind
-	if readHeader(stream, &kind) != nil || (kind.Protocol != tcpProtocol && kind.Protocol != serviceProtocol && kind.Protocol != statusProtocol && kind.Protocol != udpProtocol) {
+	if readHeader(stream, &kind) != nil {
+		s.Reset()
+		return
+	}
+	switch kind.Protocol {
+	case tcpProtocol, serviceProtocol, statusProtocol, udpProtocol:
+	case punchProtocol:
+		n.servePunch(stream, channel.RemotePeer())
+		return
+	default:
 		s.Reset()
 		return
 	}

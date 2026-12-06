@@ -148,6 +148,9 @@ cli:
   policy:                            # CLI pipe 프론트엔드(gomesh dial / rsh) 세션의 경로 정책. listener policy와 같은 구조
     allow_fwd: bulk
 
+forwarding:
+  max_relay_hops: 3                  # 이 노드가 여는 fwd 경로의 릴레이 수 상한 = 탐색 깊이 (5.2, 6.2). 생략하면 3, 범위 1–8
+
 listeners:
   - name: local-socks
     type: socks5
@@ -316,13 +319,15 @@ relay_service:
 2. 없으면 direct dial (registry endpoints + identify로 알게 된 주소, underlay 규칙 적용)
    - 실패 시 circuit v2 시그널링 연결을 만들고 DCUtR. grace 5초 대기
    - **같은 목적지에 대한 동시 direct dial / DCUtR 시도는 peer별 singleflight로 합침**. 최종 fwd 대체 여부는 각 요청의 정책으로 따로 판단
-   - 반복 실패하는 peer는 짧은 negative cache (backoff)
+   - 실패한 peer는 기억해 두고, 30초 동안은 동기 시도를 다시 하지 않음 (direct 연결이 생기면 지움)
 3. 여전히 direct가 없을 때
    - 정책에 `allow_fwd`가 없으면 (기본) → 실패 (SOCKS reply `0x04 Host unreachable`, `gomesh dial`은 exit code)
    - `allow_fwd: <class>`가 있으면 → class를 만족하는 릴레이 경로로 fwd. 경로는 탐색 결과(6.2)로 정하고, 우선순위는 릴레이 status의 여유 대역폭 등
-   - 즉 **fwd는 프론트엔드 정책(listener, `cli`) 단위 opt-in**, 기본은 DCUtR 성립을 강제
-4. 세션은 수립된 경로에 고정. 이후 DCUtR가 성공해도 이전(migration)하지 않음
-- 시간 상수 (코드 상수, v1에서는 설정 항목 아님): `DirectDialTimeout` 1.5초 (DCUtR 내부), DCUtR grace 5초, **세션 수립 전체 deadline 12초**. DCUtR의 `DirectDialTimeout`과 세션 전체 deadline은 별개
+   - 즉 **fwd는 프론트엔드 정책(listener, `cli`) 단위 opt-in**, 처음 만나는 peer에는 DCUtR 성립을 먼저 시도함
+   - fwd를 허용하는 세션은 **direct 시도가 이미 실패한 peer면 기다리지 않고 바로 fwd**로 감. direct 재시도(dial, DCUtR, fwd 경유 펀칭)는 30초 주기로 백그라운드에서 함. 새 세션마다 dial·DCUtR grace만큼 늦어지지 않게 하기 위함
+   - 동기 시도가 방금 실패해 fwd로 열었을 때도 백그라운드에서 **fwd 경유 펀칭**(4.5)을 시도함. 성공하면 이후 세션은 direct
+4. 세션은 수립된 경로에 고정. 이후 DCUtR나 펀칭이 성공해도 이전(migration)하지 않음
+- 시간 상수 (코드 상수, v1에서는 설정 항목 아님): `DirectDialTimeout` 1.5초 (DCUtR 내부), DCUtR grace 5초, **세션 수립 전체 deadline 12초**, direct 재시도 주기 30초, 백그라운드 펀칭 20초. DCUtR의 `DirectDialTimeout`과 세션 전체 deadline은 별개
 
 ### 4.3 DCUtR 설정
 - 기관망 경계를 넘는 경우에도 **TCP DCUtR 강제가 기본** (경계 QUIC 금지 유지). 기관망 ↔ NAT 뒤 외부 노드 TCP punch 25/25 성공 [실측 3]. 단, 테스트한 NAT 조합에 한한 결과임
@@ -351,6 +356,22 @@ relay_service:
   - TCP는 yamux keepalive 기본 30초 유지 (기관망 TCP 유휴 만료 20–30분)
 - 노드마다 닿는 릴레이가 다를 수 있음 (예: 기관망에서 특정 릴레이 IP 차단) [실측 2]. 릴레이끼리의 완전 연결은 운영 목표이지 보장된 불변조건이 아님. 부분 장애를 정상 상태로 취급
 
+### 4.5 fwd 경유 홀펀칭
+- DCUtR는 circuit v2 연결로 시그널링하므로 **두 노드가 같은 릴레이에 붙어 있어야** 함. 공통 릴레이가 없는 쌍(예: `A–r1`, `r2–B`)은 fwd로만 이어짐
+- 그런 쌍도 fwd 경로가 있으면 **열린 fwd e2e 채널을 시그널링 통로로** 펀칭할 수 있음. DCUtR와 같은 교환을 e2e 채널 안에서 함 (세션 종류 `/gomesh/punch/1`, fwd 채널 안에서만 받음)
+  ```
+  A → B  connect {A의 공인 주소}       A는 타이머 시작
+  B → A  connect {B의 공인 주소}       A: rtt = 경과 시간
+  A → B  sync                          B는 즉시 dial, A는 rtt/2 뒤 dial
+  ```
+  - 양쪽 모두 simultaneous connect로 dial (A는 server, B는 client 역할. DCUtR와 같음). TCP 동시 개방에서 보안 핸드셰이크의 시작 측을 정하기 위함
+  - 한 채널에서 최대 2회 시도
+- 주소: 자기 listen 주소와 관측 주소 중 공인 주소(circuit 제외), 최대 16개. **인증된 e2e 채널 안에서만** 오가고 status로 공개하지 않음
+- underlay 규칙은 양쪽이 각자의 dial·accept에 그대로 적용함 (기관망 경계 너머 QUIC 금지 유지 → 경계 너머는 TCP로만 성립)
+- 시그널링 경로는 relay_policy의 `control` class (status 질의와 같음)
+- 응답 측 동시 처리 4개 상한. 넘치면 거부
+- 결과는 status의 `fwd_punch_success` / `fwd_punch_failure`
+
 ## 5. 애플리케이션 레벨 중계 (`/gomesh/fwd`)
 
 ### 5.1 동작
@@ -377,11 +398,15 @@ relay_service:
 - **fwd 목적지가 릴레이 자신이면** 그 릴레이가 직접 세션을 처리함 (status 질의 등)
 - 재시도: 경로 설정 단계(handshake 전)의 실패는 다음 후보 경로로 재시도. **목적지에서 서비스 실행이 시작된 뒤에는 자동 재시도하지 않음**
 
-### 5.2 다단 릴레이 (v1 포함, 릴레이 최대 2개)
+### 5.2 다단 릴레이 (릴레이 수는 보내는 쪽이 정함)
 - 릴레이는 `hops`에서 다음 단계를 꺼내 `/gomesh/fwd`로 넘기고, 비어 있으면 목적지로 `/gomesh/fwd-in`
 - `src`: 클라이언트에게서 직접 받은 첫 릴레이는 헤더 값을 무시하고 실제 상대 peer ID로 채움. registry의 `relay.enabled` 노드에게서 받은 경우에만 헤더 값을 전달. 거짓이어도 목적지의 e2e 검증(3장 admission 3단계)에서 걸림 [실측 5b]
 - 다음 단계는 registry의 relay 노드만 허용 (릴레이가 일반 노드에게 새로 dial하지 않음)
-- 루프 방지: hops 수 상한 2, 경로 안에 같은 peer가 두 번 나오면 거부 (자기 자신 포함)
+- 루프 방지: 경로 안에 같은 peer가 두 번 나오면 거부 (자기 자신 포함)
+- **경로 길이는 보내는 쪽 로컬 설정** `forwarding.max_relay_hops` (기본 3). 릴레이와 목적지는 프로토콜 상한(릴레이 8개)으로 깨진 요청만 거름
+  - 단수는 릴레이 자원과 무관함: 릴레이 하나가 세션 하나에 쓰는 자원(스트림 두 개를 잇고 바이트를 넘김)은 경로 길이와 상관없고, 대역폭·세션 수·출발 peer별 세션 수는 각 릴레이가 자기 한도로 막음
+  - 단수 제한이 막던 다른 것들도 이미 막혀 있음: 루프는 중복 peer 거부, 긴 헤더는 4KiB 상한, 긴 경로가 대기 슬롯을 오래 잡는 것은 세션 수립 deadline(12초)
+  - 단수의 비용(지연, 처리량, 끊길 확률)은 세션을 연 쪽이 짐. 그래서 registry나 릴레이 설정이 아니라 보내는 쪽이 정하고, 노드마다 달라도 됨
 - **구간마다 전송 방식이 독립적**: 각 구간의 출발 노드가 자기 underlay 규칙으로 정함. 예: `A -TCP(udpwall)- R1 -QUIC- R2 -QUIC- B` [실측 5b]
 - `allow_fwd` class는 경로상의 **모든 릴레이**가 만족해야 함. 각 릴레이는 자기 제한을 각자 적용
 - 얻는 것: 공통으로 닿는 릴레이가 없는 쌍의 도달성, 첫 구간 이후 QUIC 사용, 장거리 구간을 릴레이 사이 회선에 맡김
@@ -402,17 +427,20 @@ relay_service:
 - 권한: 기본은 registry 멤버 전체 허용. inbound ACL `services: [status]`로 제한 가능
 - 요청 rate와 응답 크기에 상한
 
-### 6.2 탐색
-- **모든 릴레이에 병렬 질의**
-  - 응답으로 "누가 어느 릴레이에 어떤 전송 방식으로 붙어 있나"를 얻어 경로(한 단계 / 두 단계)를 정함
-  - 병렬이라 지연은 가장 느린 릴레이 하나의 왕복 수준. 충분한 경로를 확보하면 느린 응답을 기다리지 않고 진행할 수 있음
-- **bootstrap 규칙 (재귀 방지)**: status 조회와 경로 탐색이 서로를 부르는 순환을 막음
-  - **릴레이로 가는 경로는 탐색하지 않음**: 연결되어 있으면 direct, 아니면 연결된 아무 릴레이를 거쳐 한 단계 fwd
-  - 탐색 중에는 다른 탐색을 일으키지 않음
-  - 탐색용 질의는 relay_policy의 `control` class를 적용하고, 모든 질의에 deadline과 동시성 상한을 둠
-- 결과는 짧은 TTL로 캐시하되 **힌트로만 취급**. 실제 스트림 개설이 실패하면 다음 후보를 시도
-- 탐색 결과가 없거나 틀렸으면 후보 경로를 순서대로 시도 (`TARGET_NOT_CONNECTED` 등이면 다음). 지금 연결을 유지 중인 릴레이부터. 성공한 조합은 캐시
-- `gomesh status --all`: (1) 모든 릴레이에 병렬 질의 → (2) 각 노드까지 경로를 정해 모든 노드에 병렬 질의 → (3) 전체 연결 구조와 현황 출력
+### 6.2 탐색 (릴레이 트리워킹)
+- **직접 연결된 릴레이에서 시작해, status 응답에 나온 연결을 따라 넓혀 가는 너비 우선 탐색**
+  - 1단계: direct 연결된 릴레이들에 병렬 질의
+  - d+1단계: d단계 릴레이가 direct로 붙어 있다고 보고한 릴레이 중 처음 보는 것. **그것을 보고한 릴레이까지의 경로를 거쳐** fwd로 질의함 (보고한 릴레이가 여럿이면 차례로 시도). 연결돼 있다고 들은 경로로만 묻으므로 헛시도가 없음
+  - 단계마다, 목적지와 direct로 연결된 릴레이가 있으면 그 릴레이까지의 경로를 후보로 냄 (여유 대역폭 순). 후보를 모두 시도해도 안 될 때만 다음 단계로 넓힘 → 가까운 경로가 있으면 일찍 끝남
+  - 깊이 상한은 `forwarding.max_relay_hops`. 그보다 먼 릴레이는 경로에 쓸 수 없으므로 묻지 않음
+  - 릴레이끼리 일부 연결이 끊겨도 다른 릴레이를 거쳐 닿음 (예: `A–r1–r2–r3–B`에서 r1–r3이 끊긴 경우 3단 경로)
+- **재귀 방지**: 탐색용 질의는 이미 발견한 경로로만 보내고 경로 탐색을 다시 부르지 않음. 그래서 릴레이가 목적지인 경우(status 질의 등)도 특별 규칙 없이 같은 탐색으로 처리함
+- 릴레이 여부는 registry의 `relay.enabled`로만 판단. 탐색은 registry 릴레이로만 넓혀 가므로, 일반 노드가 status에서 무엇을 주장해도 탐색과 경로에 끼어들 수 없음
+- 질의: relay_policy의 `control` class, 단계별 deadline(1.2초 × 깊이), 동시성 상한 8
+- 단계별 결과는 15초 TTL로 캐시하고 registry가 바뀌면 버림. **힌트로만 취급**: 실제 스트림 개설이 실패하면 다음 후보를 시도
+- 탐색으로 안 되면(질의가 거부된 경우 등) 연결된 릴레이 1단, 연결된 릴레이 + 아무 릴레이 2단을 차례로 시도. 성공한 경로는 캐시
+- 비용: 2단 이상 경로가 필요하면 단계마다 왕복이 하나씩 늘어남
+- `gomesh status --all`: 각 노드까지 경로를 정해 모든 노드에 병렬 질의 → 전체 연결 구조와 현황 출력
 - 보류 (필요하면 추가): 릴레이끼리 "붙어 있는 노드" 현황을 미리 퍼뜨려 탐색 지연을 없애는 방식. 설정이 아닌 일시적 현황이라 split-brain 문제는 없음
 
 ## 7. 운영 / CLI
@@ -420,7 +448,7 @@ relay_service:
 - `gomesh status [<alias>]`: 자기 노드(또는 지정한 노드)의 status
 - `gomesh status --all`: 전체 연결 구조와 노드별 현황
 - `gomesh dial`, `gomesh rsh`: 2.2 참고
-- 메트릭: 릴레이별 사용량, 세션 수, 경로 종류별 세션 수(direct / fwd 1단 / fwd 2단), DCUtR 성공·실패
+- 메트릭: 릴레이별 사용량, 세션 수, 경로 종류별 세션 수(릴레이 수별: direct / fwd 1단 / 2단 / …), DCUtR 성공·실패, fwd 경유 펀칭 성공·실패
 
 ## 8. 구현 순서 (v1)
 세션·경로 추상화를 먼저 안정화하고 프론트엔드를 그 위에 얹음. revoke의 핵심 자료구조(세션 색인, admission 락)는 초기 단계에서 구현함.
@@ -429,14 +457,14 @@ relay_service:
 2. 세션 수명 관리(세션 색인, 스트림 추상화), inbound ACL, admission, revoke 동기화
 3. 연결 매니저(연결·reservation 분리, `Protect`), DCUtR, keepalive, singleflight, 세션 수립 deadline
 4. fwd (한 단계 → 두 단계), e2e Noise, shaping, timeout, 오류 코드
-5. status, 탐색 bootstrap, TTL 캐시, 대체 경로 시도
+5. status, 릴레이 트리워킹 탐색, TTL 캐시, 대체 경로 시도, fwd 경유 펀칭
 6. SOCKS5 (CONNECT, UDP ASSOCIATE), TCP 포워딩, DNS
 7. 핫 리로드 통합, 메트릭, 장애 복구와 운영 테스트
 - 이후: macOS / Windows 클라이언트
 
 ## 9. 남은 검증 항목
 - symmetric NAT 상대의 실제 동작 (테스트 노드 없음, 현재는 가정)
-- UDP ASSOCIATE를 fwd로 보내는 경로, status 탐색과 부분 장애 처리 (설계만 있고 미실행)
+- fwd 경유 펀칭의 NAT 조합별 성공률 (기관망 ↔ 포트 보존 NAT 한 쌍만 확인)
 - 여러 흐름이 동시에 있을 때의 shaping 정확도 (PoC는 단일 흐름 위주)
 - fwd 처리량 저하의 원인 (이중 암호화 CPU 비용은 추정. CPU profiling으로 확인 필요)
 - QUIC keepalive 10초에서 기관망 장시간 유지

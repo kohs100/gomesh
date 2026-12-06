@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -16,13 +18,21 @@ import (
 
 // Topology. Hosts and addresses come from hosts.json (see hosts.example.json):
 //
-//	local, edge         (this host, inside a network whose boundary penalizes UDP)
+//	local               (this host, inside a network whose boundary penalizes UDP)
+//	edge                (this host; underlay allows only relay-a and the inside)
 //	lab                 (lab host, inside; reachable from local by DCUtR)
-//	lab-iso             (lab host, inside; underlay rule allows only the relays → fwd 1 hop)
 //	relay-a, relay-b    (outside relays, reachable from inside over TCP)
-//	relay-far           (outside relay, unreachable from inside → fwd 1 hop via bootstrap)
-//	nat                 (behind NAT; underlay rule allows only relay-far → fwd 2 hops)
+//	relay-far           (outside relay, unreachable from inside; refuses relay-a)
+//	nat                 (behind NAT; refuses relay-a and relay-b)
 //	ghost               (registered, never started → path failure)
+//
+// The relay mesh is partial on purpose (relay-a ✕ relay-far), so paths come
+// from the relay walk:
+//
+//	local → relay-far   [relay-b]                     1 relay
+//	local → nat         [relay-b relay-far]           2 relays, then direct by fwd punch
+//	edge  → relay-far   [relay-a relay-b]             2 relays (a relay target)
+//	edge  → nat         [relay-a relay-b relay-far]   3 relays (edge can't punch out)
 
 type hostSpec struct {
 	SSH  string `json:"ssh"`
@@ -100,13 +110,12 @@ func endpointsFor(ip string, port int) []string {
 func topology(h hostsFile) []*node {
 	return []*node{
 		{alias: "local", arch: "amd64", ipv6: "fd00:e2e::1", tags: []string{"lab", "udpwall"}, run: true},
-		{alias: "edge", arch: "amd64", ipv6: "fd00:e2e::2", tags: []string{"lab", "udpwall"}, run: true},
+		{alias: "edge", arch: "amd64", ipv6: "fd00:e2e::2", tags: []string{"lab", "udpwall", "a-only"}, run: true},
 		{alias: "lab", host: h.Lab.SSH, arch: h.Lab.Arch, ipv6: "fd00:e2e::3", tags: []string{"lab", "udpwall"}, endpoints: endpointsFor(h.Lab.IP, labPort), run: true},
-		{alias: "lab-iso", host: h.Lab.SSH, arch: h.Lab.Arch, ipv6: "fd00:e2e::4", tags: []string{"lab", "udpwall", "iso"}, run: true},
 		{alias: "relay-a", host: h.RelayA.SSH, arch: h.RelayA.Arch, ipv6: "fd00:e2e::5", tags: []string{"public"}, endpoints: endpointsFor(h.RelayA.IP, relayPort), relay: true, run: true},
 		{alias: "relay-b", host: h.RelayB.SSH, arch: h.RelayB.Arch, ipv6: "fd00:e2e::6", tags: []string{"public"}, endpoints: endpointsFor(h.RelayB.IP, relayPort), relay: true, run: true},
-		{alias: "relay-far", host: h.RelayFar.SSH, arch: h.RelayFar.Arch, ipv6: "fd00:e2e::7", tags: []string{"public"}, endpoints: endpointsFor(h.RelayFar.IP, relayPort), relay: true, run: true},
-		{alias: "nat", host: h.NAT.SSH, arch: h.NAT.Arch, ipv6: "fd00:e2e::8", tags: []string{"home", "far-only"}, run: true},
+		{alias: "relay-far", host: h.RelayFar.SSH, arch: h.RelayFar.Arch, ipv6: "fd00:e2e::7", tags: []string{"public", "avoid-a"}, endpoints: endpointsFor(h.RelayFar.IP, relayPort), relay: true, run: true},
+		{alias: "nat", host: h.NAT.SSH, arch: h.NAT.Arch, ipv6: "fd00:e2e::8", tags: []string{"home", "avoid-ab"}, run: true},
 		{alias: "ghost", ipv6: "fd00:e2e::9", tags: []string{"lab"}},
 	}
 }
@@ -152,18 +161,50 @@ func (s *suite) registry(revision int, without ...string) string {
     - name: udpwall-boundary
       match: {local_tags: [udpwall], remote_ip_not_in: ['%s']}
       deny_transports: [quic]
-    - name: iso-relays-only
-      match: {local_tags: [iso], remote_ip_not_in: ['%s/32', '%s/32', '%s/32']}
+    - name: edge-relay-a-only
+      match: {local_tags: [a-only], remote_ip_not_in: ['%s', '%s/32']}
       deny_transports: [tcp, quic]
-    - name: far-only
-      match: {local_tags: [far-only], remote_ip_not_in: ['%s/32']}
+    # Rules only match "remote not in"; denying one address takes every
+    # IPv4 prefix around it (and so denies IPv6 too).
+    - name: avoid-relay-a
+      match: {local_tags: [avoid-a], remote_ip_not_in: %s}
+      deny_transports: [tcp, quic]
+    - name: avoid-relay-a-and-b
+      match: {local_tags: [avoid-ab], remote_ip_not_in: %s}
       deny_transports: [tcp, quic]
 relay_policy:
   classes:
     bulk: {allowed_tags: [public]}
     control: {allowed_tags: [public]}
-`, s.conf.InsideCIDR, s.conf.RelayA.IP, s.conf.RelayB.IP, s.conf.RelayFar.IP, s.conf.RelayFar.IP)
+`, s.conf.InsideCIDR, s.conf.InsideCIDR, s.conf.RelayA.IP,
+		quoteList(ipv4Except(s.conf.RelayA.IP)), quoteList(ipv4Except(s.conf.RelayA.IP, s.conf.RelayB.IP)))
 	return b.String()
+}
+
+// ipv4Except returns the IPv4 prefixes covering every address but ips.
+func ipv4Except(ips ...string) []string {
+	var excluded []netip.Addr
+	for _, ip := range ips {
+		excluded = append(excluded, netip.MustParseAddr(ip))
+	}
+	var out []string
+	var walk func(p netip.Prefix)
+	walk = func(p netip.Prefix) {
+		inside := slices.ContainsFunc(excluded, p.Contains)
+		switch {
+		case !inside:
+			out = append(out, p.String())
+		case p.Bits() < 32:
+			lower := netip.PrefixFrom(p.Addr(), p.Bits()+1)
+			upperBytes := p.Addr().As4()
+			bit := p.Bits()
+			upperBytes[bit/8] |= 0x80 >> (bit % 8)
+			walk(lower)
+			walk(netip.PrefixFrom(netip.AddrFrom4(upperBytes), p.Bits()+1))
+		}
+	}
+	walk(netip.MustParsePrefix("0.0.0.0/0"))
+	return out
 }
 
 func (s *suite) config(n *node) string {
@@ -486,10 +527,13 @@ func (s *suite) status(ctx context.Context, alias string) (map[string]any, error
 	return nil, fmt.Errorf("status %s: empty", alias)
 }
 
-func routeCounts(status map[string]any) [3]int {
-	var counts [3]int
+// hopCounts are sessions by number of relays (index 0 = direct).
+type hopCounts [9]int
+
+func routeCounts(status map[string]any) hopCounts {
+	var counts hopCounts
 	values, _ := status["sessions_by_hop_count"].([]any)
-	for i := range min(3, len(values)) {
+	for i := range min(len(counts), len(values)) {
 		f, _ := values[i].(float64)
 		counts[i] = int(f)
 	}
@@ -497,13 +541,14 @@ func routeCounts(status map[string]any) [3]int {
 }
 
 // waitReady waits until every non-relay node holds the relay reservations
-// its underlay rules allow, and the relays are connected to each other.
+// its underlay rules allow, and the relay links the rules allow are up.
 func (s *suite) waitReady(ctx context.Context) error {
 	want := map[string][]string{
-		"local": {"relay-a", "relay-b"}, "edge": {"relay-a", "relay-b"},
-		"lab": {"relay-a", "relay-b"}, "lab-iso": {"relay-a", "relay-b"}, "nat": {"relay-far"},
+		"local": {"relay-a", "relay-b"}, "edge": {"relay-a"},
+		"lab": {"relay-a", "relay-b"}, "nat": {"relay-far"},
 	}
 	relays := []string{"relay-a", "relay-b", "relay-far"}
+	links := map[string][]string{"relay-a": {"relay-b"}, "relay-b": {"relay-a", "relay-far"}, "relay-far": {"relay-b"}}
 	deadline := time.Now().Add(90 * time.Second)
 	for {
 		var missing []string
@@ -526,8 +571,8 @@ func (s *suite) waitReady(ctx context.Context) error {
 				missing = append(missing, relay+": "+err.Error())
 				continue
 			}
-			for _, other := range relays {
-				if other != relay && !connected(st, s.n(other).peerID) {
+			for _, other := range links[relay] {
+				if !connected(st, s.n(other).peerID) {
 					missing = append(missing, relay+"↔"+other)
 				}
 			}

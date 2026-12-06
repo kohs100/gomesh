@@ -2,8 +2,8 @@
 
 go-libp2p 기반의 소규모 프라이빗 메시 네트워크. 각 노드의 localhost 서비스를 다른 노드에서 SOCKS5, TCP 포워딩, stdin/stdout 파이프로 쓸 수 있게 함.
 
-- 노드끼리는 가능하면 **직접 연결** (direct dial, 안 되면 릴레이를 통한 DCUtR hole punching)
-- 직접 연결이 안 되는 쌍은 정책으로 허용한 경우에만 **애플리케이션 레벨 중계**(`/gomesh/fwd`, 릴레이 최대 2개)로 연결. 출발지와 목적지가 e2e Noise로 서로 인증하므로 릴레이는 페이로드를 볼 수 없음
+- 노드끼리는 가능하면 **직접 연결** (direct dial, 안 되면 릴레이를 통한 DCUtR hole punching, 공통 릴레이가 없으면 fwd 경로를 통한 hole punching)
+- 직접 연결이 안 되는 쌍은 정책으로 허용한 경우에만 **애플리케이션 레벨 중계**(`/gomesh/fwd`, 릴레이 수는 보내는 쪽 설정, 기본 최대 3개)로 연결. 출발지와 목적지가 e2e Noise로 서로 인증하므로 릴레이는 페이로드를 볼 수 없음
 - 노드 목록과 신뢰는 중앙에서 배포하는 **registry** 한 파일로 관리. registry에 없는 peer와는 연결 자체를 맺지 않음
 - 오버레이 목적지는 메시 노드의 localhost뿐. 인터넷 exit 기능은 없음
 
@@ -88,6 +88,8 @@ control:
 cli:
   policy:
     allow_fwd: bulk                  # gomesh dial/rsh 세션이 direct 실패 시 fwd를 쓸지
+forwarding:
+  max_relay_hops: 3                  # 이 노드가 여는 fwd 경로의 릴레이 수 상한 (생략하면 3)
 
 listeners:
   - name: local-socks
@@ -190,7 +192,7 @@ gomesh status home-01    # 지정한 노드 (일반 세션과 같은 경로로 �
 gomesh status --all      # 모든 노드. 결과는 질의한 alias를 키로 묶음
 ```
 
-연결, reservation, 경로 종류별 세션 수(direct / fwd 1단 / fwd 2단), DCUtR 성공·실패, 릴레이 사용량, registry revision과 마지막 fetch 시각 등을 JSON으로 출력함. 노드 식별은 peer ID로 하며, alias는 registry로 찾음.
+연결, reservation, 경로 종류별 세션 수(릴레이 수별), DCUtR와 fwd 경유 펀칭의 성공·실패, 릴레이 사용량, registry revision과 마지막 fetch 시각 등을 JSON으로 출력함. 노드 식별은 peer ID로 하며, alias는 registry로 찾음.
 
 ## 경로 선택
 
@@ -200,7 +202,9 @@ gomesh status --all      # 모든 노드. 결과는 질의한 alias를 키로 �
 2. 없으면 direct dial, 실패하면 릴레이를 통한 DCUtR (grace 5초)
 3. 그래도 direct가 없거나, 있던 direct 연결에서 스트림을 열 수 없으면
    - 프론트엔드 정책에 `allow_fwd`가 없으면 실패 (SOCKS reply `0x04`, CLI exit 2)
-   - `allow_fwd: <class>`가 있으면 class를 만족하는 릴레이로 fwd. 릴레이 status를 병렬로 질의해 경로(1단 / 2단)를 고르고, 성공한 경로는 짧게 캐시함
+   - `allow_fwd: <class>`가 있으면 class를 만족하는 릴레이로 fwd. 직접 연결된 릴레이부터 status를 물어, 응답에 나온 연결을 따라 한 단계씩 넓혀 가며 경로를 찾음 (트리워킹, 깊이는 `forwarding.max_relay_hops`). 가까운 경로가 있으면 거기서 멈추고, 성공한 경로는 짧게 캐시함
+4. fwd로 연 뒤에는 백그라운드에서 direct 연결을 다시 시도함. 공통 릴레이가 없어 DCUtR가 안 되는 쌍은 fwd 채널로 주소를 교환해 hole punching을 함. 성공하면 이후 세션은 direct
+   - direct 시도가 이미 실패한 상대에게는 새 세션이 dial·DCUtR를 기다리지 않고 바로 fwd로 감 (재시도는 30초 주기로 백그라운드에서)
 
 - 일반 노드는 모든 릴레이에 연결과 reservation을 상시 유지하고, 릴레이끼리는 연결만 유지함
 - 세션 수립 전체 deadline은 12초
@@ -230,11 +234,14 @@ go run ./e2e/gmtest stop                     # -keep으로 남긴 메시 정리 
 | 로컬 (`local_ip`, `inside_cidr`) | 클라이언트. `inside_cidr` 밖으로는 QUIC을 쓰지 않음 |
 | `lab` | `inside_cidr` 안의 다른 호스트. 로컬과 DCUtR로 직접 연결됨. `nft`를 쓸 수 있어야 함 (root) |
 | `relay_a`, `relay_b` | 로컬에서 닿는 외부 릴레이. 4001 TCP/UDP 개방 |
-| `relay_far` | 로컬에서 **닿지 않는** 외부 릴레이. 4001 TCP/UDP 개방 |
-| `nat` | NAT 뒤 호스트. underlay 규칙으로 `relay_far`에만 붙게 함 |
+| `relay_far` | 로컬에서 **닿지 않는** 외부 릴레이. 4001 TCP/UDP 개방. underlay 규칙으로 `relay_a`와는 연결하지 않게 함 |
+| `nat` | NAT 뒤 호스트. underlay 규칙으로 `relay_a`, `relay_b`에는 붙지 않게 함 (릴레이로는 `relay_far`만) |
+
+- 로컬 호스트에는 `local`과 `edge` 두 노드가 뜸. `edge`는 underlay 규칙으로 `relay_a`와 `inside_cidr`에만 붙음
+- 릴레이 메시를 일부러 끊어 둠 (`relay_a` ✕ `relay_far`). 그래서 `local → nat`은 처음엔 릴레이 2개(그 뒤 fwd 경유 펀칭으로 direct), `edge → relay_far`는 2개, `edge → nat`은 3개를 거침
 
 - 각 호스트의 `~/gomesh-e2e`를 지우고 새로 설치함. 테스트 백엔드는 47101–47104 포트(loopback)를 씀
-- 다루는 시나리오: 경로 종류별 세션(direct, DCUtR, fwd 1단, 릴레이 대상 bootstrap, fwd 2단), 대용량 전송, SOCKS CONNECT / UDP ASSOCIATE, TCP 포워딩, DNS, TUN 경로(tun2socks), direct 전용 정책, ACL과 종료 코드, 인증 실패 폭주, accept EMFILE 복구, 끊긴 direct 연결에서 fwd로 대체, 수신 전용 UDP 세션의 idle 유지, registry revoke
+- 다루는 시나리오: 경로 종류별 세션(direct, DCUtR, fwd 1·2·3단, 2단 떨어진 릴레이 대상), fwd 경유 펀칭, 대용량 전송, SOCKS CONNECT / UDP ASSOCIATE, TCP 포워딩, DNS, TUN 경로(tun2socks), direct 전용 정책, ACL과 종료 코드, 인증 실패 폭주, accept EMFILE 복구, 끊긴 direct 연결에서 fwd로 대체, 수신 전용 UDP 세션의 idle 유지, registry revoke
 - TUN 경로 테스트는 root 없이 돌아감. `pasta`로 만든 네트워크 네임스페이스 안에 `tun0`을 만들고 `fd00:e2e::/64`만 그쪽으로 보냄. 그 안에서 tun2socks(`go install`로 빌드, 이 모듈의 의존성은 아님)가 로컬 노드의 SOCKS5로 넘기고, 일반 TCP/UDP 클라이언트와 DNS 조회가 오버레이 주소로 그대로 동작하는지 확인함. `pasta`가 없으면 건너뜀
 - `lab` 호스트에 일시적으로 nftables 테이블(`inet gomesh_e2e`)을 추가하고 테스트가 끝나면 지움
 - 결과는 `e2e/out/report.txt`, 각 호스트 로그는 `e2e/out/logs/`

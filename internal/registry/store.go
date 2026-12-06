@@ -267,17 +267,20 @@ type SessionView struct {
 	Path   []peer.ID `json:"relays,omitempty"`
 }
 
-func (s *Store) SessionStatus(limit int) ([3]int, []SessionView, bool) {
+// SessionStatus counts active sessions by relay count (index 0 = direct,
+// trailing empty buckets omitted) and lists up to limit forwarded ones.
+func (s *Store) SessionStatus(limit int) ([]int, []SessionView, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	var counts [3]int
+	counts := []int{0}
 	var forwarded []SessionView
 	var truncated bool
 	for session := range s.sessions {
 		hops := len(session.Path)
-		if hops < len(counts) {
-			counts[hops]++
+		for len(counts) <= hops {
+			counts = append(counts, 0)
 		}
+		counts[hops]++
 		if hops == 0 {
 			continue
 		}

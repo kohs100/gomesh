@@ -289,7 +289,6 @@ func (n *Node) statusControl(ctx context.Context, conn *net.UnixConn, req contro
 	result := statusResult{Nodes: make(map[string]nodeStatus), Failures: make(map[string]string)}
 	aliases := []string{req.Alias}
 	if req.All {
-		n.discover(ctx)
 		aliases = n.registry.Snapshot().Aliases()
 	}
 	var mu sync.Mutex

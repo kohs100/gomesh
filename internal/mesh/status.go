@@ -7,14 +7,12 @@ import (
 	"gomesh/internal/registry"
 	"io"
 	"runtime"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
-	"github.com/libp2p/go-libp2p/core/protocol"
 	ma "github.com/multiformats/go-multiaddr"
 	"golang.org/x/time/rate"
 )
@@ -22,7 +20,7 @@ import (
 const (
 	statusSize       = 256 << 10
 	discoveryTTL     = 15 * time.Second
-	discoveryTimeout = 1200 * time.Millisecond
+	discoveryTimeout = 1200 * time.Millisecond // per relay level, times its depth
 	statusParallel   = 8
 )
 
@@ -39,13 +37,14 @@ type cachedPath struct {
 type telemetry struct {
 	services                   map[string]*atomic.Int64
 	goodPaths                  map[routeKey]cachedPath
-	routes                     [3]atomic.Uint64
+	routes                     [protocolMaxRelays + 1]atomic.Uint64
 	punchSuccess, punchFailure atomic.Uint64
+	fwdPunchSuccess            atomic.Uint64
+	fwdPunchFailure            atomic.Uint64
 	reservations               sync.Map
 	statusRate                 *rate.Limiter
 	discoveryMu                sync.Mutex
-	discoveryAt                time.Time
-	hints                      relayHints
+	walk                       *relayWalk
 }
 
 type connectionStatus struct {
@@ -61,7 +60,7 @@ type serviceStatus struct {
 }
 
 type nodeStatus struct {
-	ActiveSessions [3]int                   `json:"active_sessions_by_hop_count"`
+	ActiveSessions []int                    `json:"active_sessions_by_hop_count"`
 	Forwarded      []registry.SessionView   `json:"forwarded_sessions,omitempty"`
 	Truncated      bool                     `json:"truncated,omitempty"`
 	Revision       uint64                   `json:"registry_revision"`
@@ -72,9 +71,11 @@ type nodeStatus struct {
 	Services       map[string]serviceStatus `json:"services"`
 	Connections    []connectionStatus       `json:"connections"`
 	Reservations   map[string]time.Time     `json:"reservations"`
-	RouteCounts    [3]uint64                `json:"sessions_by_hop_count"`
+	RouteCounts    []uint64                 `json:"sessions_by_hop_count"`
 	PunchSuccess   uint64                   `json:"dcutr_success"`
 	PunchFailure   uint64                   `json:"dcutr_failure"`
+	FwdPunchOK     uint64                   `json:"fwd_punch_success"`
+	FwdPunchFailed uint64                   `json:"fwd_punch_failure"`
 	Relay          *relayStatus             `json:"relay,omitempty"`
 }
 
@@ -105,6 +106,7 @@ func (n *Node) status() nodeStatus {
 		s.Services[svc.Name] = state
 	}
 	s.ActiveSessions, s.Forwarded, s.Truncated = n.registry.SessionStatus(256)
+	s.ActiveSessions = trimCounts(s.ActiveSessions)
 	for _, conn := range n.host.Network().Conns() {
 		if len(s.Connections) >= 512 {
 			s.Truncated = true
@@ -129,11 +131,14 @@ func (n *Node) status() nodeStatus {
 		}
 		return true
 	})
-	for i := range s.RouteCounts {
-		s.RouteCounts[i] = n.observability.routes[i].Load()
+	for i := range n.observability.routes {
+		s.RouteCounts = append(s.RouteCounts, n.observability.routes[i].Load())
 	}
+	s.RouteCounts = trimCounts(s.RouteCounts)
 	s.PunchSuccess = n.observability.punchSuccess.Load()
 	s.PunchFailure = n.observability.punchFailure.Load()
+	s.FwdPunchOK = n.observability.fwdPunchSuccess.Load()
+	s.FwdPunchFailed = n.observability.fwdPunchFailure.Load()
 	if r.IsRelay(n.host.ID()) {
 		f := n.forward
 		f.mu.Lock()
@@ -144,6 +149,16 @@ func (n *Node) status() nodeStatus {
 		}
 	}
 	return s
+}
+
+// trimCounts drops trailing zero buckets (but keeps direct, index 0), so
+// status shows only the path lengths in use.
+func trimCounts[T int | uint64](counts []T) []T {
+	end := len(counts)
+	for end > 1 && counts[end-1] == 0 {
+		end--
+	}
+	return counts[:end]
 }
 
 func (n *Node) serveStatus(s sessionStream) {
@@ -188,110 +203,6 @@ func (n *Node) queryStatus(ctx context.Context, alias string) (nodeStatus, error
 	return decodeStatus(s)
 }
 
-func (n *Node) openBootstrap(ctx context.Context, target peer.ID, class string, proto protocol.ID) (sessionStream, func(), error) {
-	r := n.registry.Snapshot()
-	for _, id := range r.Relays() {
-		if id == target || id == n.host.ID() || !r.AllowsRelay(class, id) || n.bestDirect(id) == nil {
-			continue
-		}
-		s, release, err := n.forwardPath(ctx, target, class, []peer.ID{id})
-		if err != nil {
-			continue
-		}
-		if err := writeHeader(s, sessionKind{proto}); err != nil {
-			s.Reset()
-			release()
-			continue
-		}
-		n.observability.routes[1].Add(1)
-		return s, release, nil
-	}
-	return nil, nil, sessionError(noRoute)
-}
-
-func (n *Node) probeRelay(ctx context.Context, id peer.ID) (nodeStatus, error) {
-	var s sessionStream
-	var release func()
-	var err error
-	if conn := n.bestDirect(id); conn != nil {
-		s, err = openStream(ctx, conn, statusProtocol)
-		release = func() {}
-	} else {
-		s, release, err = n.openBootstrap(ctx, id, "control", statusProtocol)
-	}
-	if err != nil {
-		return nodeStatus{}, err
-	}
-	defer release()
-	defer s.Close()
-	if err := writeHeader(s, request{Service: "status"}); err != nil {
-		return nodeStatus{}, err
-	}
-	var reply response
-	if err := readHeader(s, &reply); err != nil {
-		return nodeStatus{}, err
-	}
-	if reply.Code != okCode {
-		return nodeStatus{}, sessionError(reply.Code)
-	}
-	return decodeStatus(s)
-}
-
-type relayHints map[peer.ID]nodeStatus
-
-func (h relayHints) available(id peer.ID) float64 {
-	relay := h[id].Relay
-	if relay == nil {
-		return 0
-	}
-	rate, _ := bandwidth(relay.Limits.Bandwidth)
-	if rate == 0 {
-		return 1e15 / float64(relay.Active+1)
-	}
-	return rate / float64(relay.Active+1)
-}
-
-func (h relayHints) paths(target peer.ID, firstHops, relays []peer.ID) [][]peer.ID {
-	var paths [][]peer.ID
-	for _, first := range firstHops {
-		if h.connected(first, target) {
-			paths = append(paths, []peer.ID{first})
-		}
-	}
-	for _, first := range firstHops {
-		for _, second := range relays {
-			if first != second && h.connected(first, second) && h.connected(second, target) {
-				paths = append(paths, []peer.ID{first, second})
-			}
-		}
-	}
-	slices.SortStableFunc(paths, func(a, b []peer.ID) int {
-		if len(a) != len(b) {
-			return len(a) - len(b)
-		}
-		capacity := func(path []peer.ID) float64 {
-			bps := h.available(path[0])
-			for _, id := range path[1:] {
-				bps = min(bps, h.available(id))
-			}
-			return bps
-		}
-		switch {
-		case capacity(a) > capacity(b):
-			return -1
-		case capacity(a) < capacity(b):
-			return 1
-		default:
-			return 0
-		}
-	})
-	return paths
-}
-
-func (h relayHints) connected(from, to peer.ID) bool {
-	return slices.ContainsFunc(h[from].Connections, func(c connectionStatus) bool { return c.Peer == to && c.Mode == "direct" })
-}
-
 func parallelItems[T any](ctx context.Context, items []T, work func(T)) {
 	queue := make(chan T, len(items))
 	for _, item := range items {
@@ -310,34 +221,4 @@ func parallelItems[T any](ctx context.Context, items []T, work func(T)) {
 		})
 	}
 	wg.Wait()
-}
-
-func (n *Node) discover(parent context.Context) relayHints {
-	t := &n.observability
-	t.discoveryMu.Lock()
-	if time.Since(t.discoveryAt) < discoveryTTL {
-		hints := t.hints
-		t.discoveryMu.Unlock()
-		return hints
-	}
-	t.discoveryMu.Unlock()
-	ctx, cancel := context.WithTimeout(parent, discoveryTimeout)
-	defer cancel()
-	hints := make(relayHints)
-	var mu sync.Mutex
-	parallelItems(ctx, n.registry.Snapshot().Relays(), func(id peer.ID) {
-		if id == n.host.ID() {
-			return
-		}
-		status, err := n.probeRelay(ctx, id)
-		if err == nil {
-			mu.Lock()
-			hints[id] = status
-			mu.Unlock()
-		}
-	})
-	t.discoveryMu.Lock()
-	t.hints, t.discoveryAt = hints, time.Now()
-	t.discoveryMu.Unlock()
-	return hints
 }

@@ -18,7 +18,11 @@ import (
 const (
 	directDialTimeout = 1500 * time.Millisecond
 	punchGrace        = 5 * time.Second
-	dialBackoff       = 3 * time.Second
+	// directRetry is how long after a failed direct attempt the next one is
+	// made. Meanwhile sessions that allow fwd use it at once, and the retry
+	// itself runs in the background.
+	directRetry    = 30 * time.Second
+	upgradeTimeout = 20 * time.Second
 )
 
 func isDirect(c network.Conn) bool {
@@ -77,26 +81,55 @@ func endpoints(node registry.Node) []ma.Multiaddr {
 	return addrs
 }
 
+// directFailed reports whether the last direct attempt to id failed (and
+// no direct connection has come up since).
+func (n *Node) directFailed(id peer.ID) bool {
+	n.dialMu.Lock()
+	defer n.dialMu.Unlock()
+	_, failed := n.failedDials[id]
+	return failed
+}
+
+// directRetryDue reports whether a direct attempt to id may be made now.
+func (n *Node) directRetryDue(id peer.ID) bool {
+	n.dialMu.Lock()
+	defer n.dialMu.Unlock()
+	retry, failed := n.failedDials[id]
+	return !failed || !time.Now().Before(retry)
+}
+
+// recordDirect notes the outcome of a direct attempt. A failure seen under
+// an older registry snapshot is dropped: the refresh cleared the state.
+func (n *Node) recordDirect(id peer.ID, ok bool, snapshot *registry.Registry) {
+	n.dialMu.Lock()
+	defer n.dialMu.Unlock()
+	switch {
+	case ok:
+		delete(n.failedDials, id)
+	case n.registry.Snapshot() == snapshot:
+		n.failedDials[id] = time.Now().Add(directRetry)
+	}
+}
+
+// establishDirect is the synchronous direct attempt: dial, then DCUtR.
 func (n *Node) establishDirect(id peer.ID) (network.Conn, error) {
 	if conn := n.bestDirect(id); conn != nil {
 		return conn, nil
 	}
+	if !n.directRetryDue(id) {
+		return nil, errors.New("recent direct dial failed")
+	}
+	snapshot := n.registry.Snapshot()
+	conn, err := n.tryDirect(id)
+	n.recordDirect(id, conn != nil, snapshot)
+	return conn, err
+}
+
+func (n *Node) tryDirect(id peer.ID) (network.Conn, error) {
 	snapshot := n.registry.Snapshot()
 	alias, ok := snapshot.Alias(id)
 	if !ok {
 		return nil, errors.New("peer is no longer registered")
-	}
-	n.dialMu.Lock()
-	now := time.Now()
-	for failed, until := range n.failedDials {
-		if !now.Before(until) {
-			delete(n.failedDials, failed)
-		}
-	}
-	_, backedOff := n.failedDials[id]
-	n.dialMu.Unlock()
-	if backedOff {
-		return nil, errors.New("recent direct dial failed")
 	}
 	target, _ := snapshot.Node(alias)
 	n.host.Peerstore().AddAddrs(id, endpoints(target), peerstore.TempAddrTTL)
@@ -112,12 +145,39 @@ func (n *Node) establishDirect(id peer.ID) (network.Conn, error) {
 		return conn, nil
 	}
 	n.observability.punchFailure.Add(1)
-	n.dialMu.Lock()
-	if n.registry.Snapshot() == snapshot {
-		n.failedDials[id] = time.Now().Add(dialBackoff)
-	}
-	n.dialMu.Unlock()
 	return nil, errors.Join(errors.New("no usable direct connection"), directErr, punchErr)
+}
+
+// startUpgrade tries, in the background, to replace forwarding to id with a
+// direct connection: dial and DCUtR (unless they just failed), then a hole
+// punch signaled through the forwarding path. Sessions already open stay
+// on their path; later ones use the direct connection.
+func (n *Node) startUpgrade(id peer.ID, justFailed bool) {
+	if !justFailed && !n.directRetryDue(id) {
+		return
+	}
+	n.upgrades.DoChan(string(id), func() (any, error) {
+		if n.bestDirect(id) != nil {
+			return nil, nil
+		}
+		snapshot := n.registry.Snapshot()
+		if !justFailed {
+			if conn, _ := n.tryDirect(id); conn != nil {
+				n.recordDirect(id, true, snapshot)
+				return nil, nil
+			}
+		}
+		ctx, cancel := context.WithTimeout(n.ctx, upgradeTimeout)
+		defer cancel()
+		err := n.fwdPunch(ctx, id)
+		if err == nil {
+			n.observability.fwdPunchSuccess.Add(1)
+		} else {
+			n.observability.fwdPunchFailure.Add(1)
+		}
+		n.recordDirect(id, err == nil, snapshot)
+		return nil, err
+	})
 }
 
 func (n *Node) punch(id peer.ID) (network.Conn, error) {

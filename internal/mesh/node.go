@@ -2,6 +2,7 @@ package mesh
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -47,6 +48,8 @@ type Node struct {
 	maintenanceDone chan struct{}
 	relayChanged    chan struct{}
 	dials           singleflight.Group
+	upgrades        singleflight.Group
+	punchSlots      chan struct{}
 	dialMu          sync.Mutex
 	failedDials     map[peer.ID]time.Time
 	host            host.Host
@@ -95,7 +98,7 @@ func Start(ctx context.Context, config Config) (*Node, error) {
 	n := &Node{
 		host: h, noise: transport, forward: newForwardLimits(config.RelayService.Limits), registry: store, config: config, ctx: lifetime, cancel: cancel,
 		maintenanceDone: make(chan struct{}), directDone: make(chan struct{}), relayChanged: make(chan struct{}, 1),
-		failedDials: make(map[peer.ID]time.Time),
+		failedDials: make(map[peer.ID]time.Time), punchSlots: make(chan struct{}, punchParallel),
 	}
 	n.observability.services = make(map[string]*atomic.Int64, len(config.Services))
 	for _, service := range config.Services {
@@ -155,7 +158,7 @@ func (n *Node) Refresh(ctx context.Context) error {
 		clear(n.failedDials)
 		n.dialMu.Unlock()
 		n.observability.discoveryMu.Lock()
-		n.observability.discoveryAt = time.Time{}
+		n.observability.walk = nil
 		clear(n.observability.goodPaths)
 		n.observability.discoveryMu.Unlock()
 		select {
@@ -189,17 +192,31 @@ func (n *Node) openSession(ctx context.Context, alias string, req request, class
 	}
 	var stream sessionStream
 	var release func()
-	direct, err := n.openDirect(ctx, alias, id, proto, class != "")
-	if err == nil {
-		stream = direct
-		release, err = n.registry.Admit(registry.Session{
-			SourcePeer: n.host.ID(), TargetPeer: id, Close: stream.Reset,
-		}, nil)
-		if err != nil {
-			stream.Reset()
-			return nil, nil, err
-		}
+	var err error
+	if class != "" && n.bestDirect(id) == nil && n.directFailed(id) {
+		// A direct attempt already failed: don't make every session wait for
+		// another one. Go straight to fwd and retry direct in the background.
+		n.startUpgrade(id, false)
+		err = errors.New("direct connection failed recently")
 	} else {
+		var direct network.Stream
+		direct, err = n.openDirect(ctx, alias, id, proto, class != "")
+		if err == nil {
+			stream = direct
+			release, err = n.registry.Admit(registry.Session{
+				SourcePeer: n.host.ID(), TargetPeer: id, Close: stream.Reset,
+			}, nil)
+			if err != nil {
+				stream.Reset()
+				return nil, nil, err
+			}
+		} else if class != "" && n.bestDirect(id) == nil {
+			// Dial and DCUtR just failed: punch through the forwarding path
+			// in the background, so later sessions can go direct.
+			n.startUpgrade(id, true)
+		}
+	}
+	if stream == nil {
 		// Path setup failed (no direct connection, or a stale one that could
 		// not open a stream): try the forwarding path if policy allows it.
 		if class == "" {
@@ -231,8 +248,11 @@ func (n *Node) openSession(ctx context.Context, alias string, req request, class
 		return nil, nil, err
 	}
 	success = true
-	if _, direct := stream.(network.Stream); direct {
+	switch s := stream.(type) {
+	case network.Stream:
 		n.observability.routes[0].Add(1)
+	case encryptedStream:
+		n.observability.routes[s.relays].Add(1)
 	}
 	return stream, release, nil
 }

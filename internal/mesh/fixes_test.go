@@ -99,3 +99,17 @@ func TestUDPBackendSwitchesToIPv6Loopback(t *testing.T) {
 		t.Fatalf("IPv6 backend got %q, %v", buf[:count], err)
 	}
 }
+
+func TestMaxRelayHopsDefaultAndRange(t *testing.T) {
+	c := Config{}
+	c.Node.Alias, c.Node.PrivateKey, c.Control.Socket = "a", "a.key", "a.sock"
+	if err := c.validate(); err != nil || c.Forwarding.MaxRelayHops != defaultMaxRelayHops {
+		t.Fatalf("default: %d, %v", c.Forwarding.MaxRelayHops, err)
+	}
+	for _, bad := range []int{-1, protocolMaxRelays + 1} {
+		c.Forwarding.MaxRelayHops = bad
+		if err := c.validate(); err == nil {
+			t.Fatalf("max_relay_hops %d accepted", bad)
+		}
+	}
+}

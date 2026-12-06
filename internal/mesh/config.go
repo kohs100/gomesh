@@ -32,6 +32,12 @@ type Config struct {
 			AllowFwd string `yaml:"allow_fwd"`
 		}
 	}
+	// Forwarding is the sending side's path search: how many relays a
+	// forwarded path from this node may use. Relays and targets do not need
+	// the same value; they only check protocolMaxRelays.
+	Forwarding struct {
+		MaxRelayHops int `yaml:"max_relay_hops"`
+	}
 	RelayService struct {
 		Limits RelayLimits
 	} `yaml:"relay_service"`
@@ -120,6 +126,12 @@ func LoadConfig(path string) (Config, error) {
 func (c *Config) validate() error {
 	if c.Node.Alias == "" || c.Node.PrivateKey == "" || c.Control.Socket == "" {
 		return errors.New("node.alias, node.private_key and control.socket are required")
+	}
+	switch hops := &c.Forwarding.MaxRelayHops; {
+	case *hops == 0:
+		*hops = defaultMaxRelayHops
+	case *hops < 1 || *hops > protocolMaxRelays:
+		return fmt.Errorf("forwarding.max_relay_hops must be between 1 and %d", protocolMaxRelays)
 	}
 	limits := c.RelayService.Limits
 	if limits.MaxSessions < 0 {

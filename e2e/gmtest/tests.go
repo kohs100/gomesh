@@ -84,31 +84,30 @@ func random(size int) []byte {
 	return b
 }
 
-func (s *suite) localRoutes(ctx context.Context) ([3]int, error) {
-	st, err := s.status(ctx, "local")
+func (s *suite) routes(ctx context.Context, alias string) (hopCounts, error) {
+	st, err := s.status(ctx, alias)
 	if err != nil {
-		return [3]int{}, err
+		return hopCounts{}, err
 	}
 	return routeCounts(st), nil
 }
 
+func (s *suite) localRoutes(ctx context.Context) (hopCounts, error) { return s.routes(ctx, "local") }
+
 // checkHops verifies which route kind a session used, from the change in
-// local's per-hop session counters. Discovery probes to relays that are not
-// directly connected count as one-hop sessions, so only a lower bound is
-// checked at the expected hop count.
-func checkHops(before, after [3]int, want int) error {
-	var delta [3]int
+// the source's per-hop session counters. Relay walk probes and background
+// punch signaling are not sessions and do not count.
+func checkHops(before, after hopCounts, want int) error {
+	var delta hopCounts
+	ok := true
 	for i := range delta {
 		delta[i] = after[i] - before[i]
-	}
-	ok := delta[want] >= 1
-	for i := range delta {
-		if i != want && (i != 1 || want == 0) && delta[i] != 0 {
+		if (i == want) != (delta[i] == 1) {
 			ok = false
 		}
 	}
 	if !ok {
-		return fmt.Errorf("route counters changed by %v, want a %d-hop session", delta, want)
+		return fmt.Errorf("route counters changed by %v, want one %d-hop session", delta[:], want)
 	}
 	return nil
 }
@@ -170,33 +169,58 @@ func (s *suite) testStatusAll() (string, error) {
 	return fmt.Sprintf("%d nodes, ghost: %s", len(got), result.Failures["ghost"]), nil
 }
 
+// pathTargets are first sessions: before any of them, no node has a
+// session to its target, so a forwarded one shows the walk's shortest path.
 var pathTargets = []struct {
-	alias string
-	hops  int
-	why   string
+	from, alias string
+	hops        int
+	why         string
 }{
-	{"relay-a", 0, "direct TCP to an outside relay"},
-	{"relay-b", 0, "direct TCP to an outside relay"},
-	{"lab", 0, "inside↔inside via DCUtR"},
-	{"lab-iso", 1, "underlay allows only relays"},
-	{"relay-far", 1, "relay unreachable from inside (bootstrap)"},
-	{"nat", 2, "attached to relay-far only"},
+	{"local", "relay-a", 0, "direct TCP to an outside relay"},
+	{"local", "relay-b", 0, "direct TCP to an outside relay"},
+	{"local", "lab", 0, "inside↔inside via DCUtR"},
+	{"local", "relay-far", 1, "relay unreachable from inside; relay-b reports it"},
+	{"local", "nat", 2, "no shared relay: relay-b → relay-far"},
+	{"edge", "relay-far", 2, "relay target, relay-a ✕ relay-far"},
+	{"edge", "nat", 3, "relay-a → relay-b → relay-far"},
 }
 
-func (s *suite) testDialPath(ctx context.Context, alias string, hops int) (string, error) {
-	before, err := s.localRoutes(ctx)
+// testFwdPunch waits for local's background hole punch to nat (signaled
+// through the forwarding path, since they share no relay for DCUtR), then
+// checks that a new session goes direct.
+func (s *suite) testFwdPunch(ctx context.Context) (string, error) {
+	start := time.Now()
+	for {
+		st, err := s.status(ctx, "local")
+		if err != nil {
+			return "", err
+		}
+		if connected(st, s.n("nat").peerID) {
+			ok, _ := st["fwd_punch_success"].(float64)
+			detail, err := s.testDialPath(ctx, "local", "nat", 0)
+			return fmt.Sprintf("direct %v after the first session (fwd_punch_success %v); then %s", time.Since(start).Round(time.Second), ok, detail), err
+		}
+		if time.Since(start) > 60*time.Second {
+			return "", fmt.Errorf("no direct local↔nat connection after 60s (fwd_punch_failure %v)", st["fwd_punch_failure"])
+		}
+		time.Sleep(time.Second)
+	}
+}
+
+func (s *suite) testDialPath(ctx context.Context, from, alias string, hops int) (string, error) {
+	before, err := s.routes(ctx, from)
 	if err != nil {
 		return "", err
 	}
 	payload := random(1 << 20)
-	res := s.dial("local", alias, "echo", payload)
+	res := s.dial(from, alias, "echo", payload)
 	if res.code != 0 {
 		return "", fmt.Errorf("exit %d: %s", res.code, res.stderr)
 	}
 	if !bytes.Equal(res.stdout, payload) {
 		return "", fmt.Errorf("echo mismatch (%d of %d bytes)", len(res.stdout), len(payload))
 	}
-	after, err := s.localRoutes(ctx)
+	after, err := s.routes(ctx, from)
 	if err != nil {
 		return "", err
 	}
@@ -216,7 +240,7 @@ func (s *suite) testBulk(alias string) (string, error) {
 func (s *suite) testSocksConnect() (string, error) {
 	auth := socksOptions{user: socksUser, pass: socksPass}
 	var lines []string
-	for _, host := range []string{"lab.mesh", s.n("lab-iso").ipv6, "nat.mesh", "relay-far.mesh"} {
+	for _, host := range []string{"lab.mesh", s.n("relay-far").ipv6, "nat.mesh"} {
 		conn, err := socksConnect(socksAuth, host, portTCPEcho, auth)
 		if err != nil {
 			return strings.Join(lines, "; "), fmt.Errorf("%s: %w", host, err)
@@ -280,7 +304,7 @@ func (s *suite) testSocksUDP() (string, error) {
 	}
 	defer a.Close()
 	var lines []string
-	for _, alias := range []string{"lab", "lab-iso", "nat"} {
+	for _, alias := range []string{"lab", "relay-far", "nat"} {
 		start := time.Now()
 		from, err := a.udpEcho(alias+".mesh", portUDPEcho, 20*time.Second)
 		if err != nil {
@@ -317,11 +341,11 @@ func (s *suite) testDirectOnly() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	_, err = socksConnect(socksDirect, "lab-iso.mesh", portTCPEcho, socksOptions{})
+	_, err = socksConnect(socksDirect, "relay-far.mesh", portTCPEcho, socksOptions{})
 	if code, ok := err.(socksError); !ok || code != 4 {
-		return "", fmt.Errorf("lab-iso without allow_fwd: got %v, want SOCKS reply 4", err)
+		return "", fmt.Errorf("relay-far without allow_fwd: got %v, want SOCKS reply 4", err)
 	}
-	return "lab OK; lab-iso → reply 4 (host unreachable)", nil
+	return "lab OK; relay-far → reply 4 (host unreachable)", nil
 }
 
 func (s *suite) testACLAndExitCodes() (string, error) {
@@ -337,7 +361,7 @@ func (s *suite) testACLAndExitCodes() (string, error) {
 		{"lab", "secret", 3, "DENIED"},
 		{"lab", "absent", 4, "NO_SUCH_SERVICE"},
 		{"ghost", "echo", 2, "PATH_FAILED"},
-		{"lab-iso", "secret", 3, "DENIED"}, // DENIED must survive a forwarded path
+		{"relay-far", "secret", 3, "DENIED"}, // DENIED must survive a forwarded path
 	}
 	var lines []string
 	for _, c := range checks {
@@ -483,7 +507,7 @@ func (s *suite) startUDPPush() (*udpPush, error) {
 		return nil, err
 	}
 	p := &udpPush{assoc: a, start: time.Now(), done: make(chan error, 1)}
-	if err := a.send("lab-iso.mesh", portUDPPush, []byte("start")); err != nil {
+	if err := a.send("relay-far.mesh", portUDPPush, []byte("start")); err != nil {
 		a.Close()
 		return nil, err
 	}

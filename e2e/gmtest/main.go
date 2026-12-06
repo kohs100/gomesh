@@ -110,19 +110,21 @@ func run(hosts hostsFile, out string, keep bool) int {
 	r := s.report
 	fmt.Println("=== tests")
 	r.run("config-validation", s.testConfigValidation)
+	// First sessions to each target come before anything else touches them.
+	for _, t := range pathTargets {
+		r.run("dial-path/"+t.from+"→"+t.alias, func() (string, error) {
+			detail, err := s.testDialPath(ctx, t.from, t.alias, t.hops)
+			return fmt.Sprintf("%s [%d relays, %s]", detail, t.hops, t.why), err
+		})
+	}
 	var push *udpPush
 	r.run("udp-push-start", func() (string, error) {
 		var err error
 		push, err = s.startUDPPush()
-		return "receive-only association to lab-iso, finishes after ~160s", err
+		return "receive-only association to relay-far (fwd), finishes after ~160s", err
 	})
+	r.run("fwd-punch/nat", func() (string, error) { return s.testFwdPunch(ctx) })
 	r.run("status-all", s.testStatusAll)
-	for _, t := range pathTargets {
-		r.run("dial-path/"+t.alias, func() (string, error) {
-			detail, err := s.testDialPath(ctx, t.alias, t.hops)
-			return fmt.Sprintf("%s [%d hop, %s]", detail, t.hops, t.why), err
-		})
-	}
 	r.run("bulk/lab", func() (string, error) { return s.testBulk("lab") })
 	r.run("bulk/nat", func() (string, error) { return s.testBulk("nat") })
 	r.run("socks-connect", s.testSocksConnect)
@@ -133,7 +135,7 @@ func run(hosts hostsFile, out string, keep bool) int {
 	if _, err := exec.LookPath("pasta"); err != nil {
 		r.run("tun", func() (string, error) { return "", fmt.Errorf("%w: pasta not installed", errSkip) })
 	} else {
-		results, err := s.testTUN([]string{"lab", "lab-iso", "nat"})
+		results, err := s.testTUN([]string{"lab", "relay-far", "nat"})
 		for _, res := range results {
 			r.run(res.Name, func() (string, error) {
 				if !res.OK {
