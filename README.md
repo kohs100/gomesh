@@ -239,6 +239,11 @@ go run ./e2e/gmtest stop                     # -keep으로 남긴 메시 정리 
 - `lab` 호스트에 일시적으로 nftables 테이블(`inet gomesh_e2e`)을 추가하고 테스트가 끝나면 지움
 - 결과는 `e2e/out/report.txt`, 각 호스트 로그는 `e2e/out/logs/`
 
+## 문서
+- [docs/spec.md](docs/spec.md): 설계와 결정 사항 (보안·신뢰 모델, 세션 프로토콜, 경로 선택, fwd, 탐색)
+- [docs/measurements.md](docs/measurements.md): 설계 근거가 된 PoC 실측 (연결 선택, DCUtR, fwd 처리량, NAT 유휴 만료). 측정 도구는 `poc/`
+- [docs/road-not-taken.md](docs/road-not-taken.md): 검토했지만 채택하지 않았거나 미룬 선택지와 그 이유
+
 ## 제약 (v1)
 - timeout 같은 튜닝 값은 설정 항목이 아니라 코드 상수
 - symmetric NAT 노드와의 hole punching은 기대하지 않음. 그런 쌍은 `allow_fwd`가 필요함

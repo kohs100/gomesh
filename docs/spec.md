@@ -1,0 +1,444 @@
+# gomesh 사양 (go-libp2p 기반 메시 네트워크)
+
+이 문서는 설계와 결정 사항만 다룸. 근거가 된 실측은 [measurements.md](measurements.md) 참고.
+`[실측 N]` 표기는 measurements.md의 해당 절을 가리킴. 검토했지만 채택하지 않은 선택지는 [road-not-taken.md](road-not-taken.md).
+
+## 0. 범위와 원칙
+- 지원 플랫폼: **Linux amd64/arm64 우선** (Synology DSM 7.1, 커널 4.4 포함 동작 확인). macOS, Windows 클라이언트는 후순위
+- 오버레이 목적지는 메시 노드의 localhost 서비스뿐. 인터넷 exit 기능은 v1 범위 밖
+- **registry는 최소한의 정보만** 담음. 노드가 스스로 정할 수 있거나 런타임에 알 수 있는 것은 넣지 않음 (릴레이 제한값, 버전 정보 등)
+- **앞질러 만드는 기능은 넣지 않음.** 가장 단순한 형태로 시작하고, 필요가 확인되면 확장함. timeout 같은 튜닝 값은 v1에서 설정 항목이 아니라 코드 상수로 둠
+- go-libp2p v0.52.0 기준 (PoC에서 확인한 동작에 의존하는 부분이 있으므로 버전 고정)
+- 핵심 위험은 연결 가능성보다 **connection, reservation, stream, session, 인증된 identity의 수명과 소유 관계를 혼동하는 것**. 각 개념을 별도 상태로 관리함
+
+## 1. 설정
+
+### 1.1 registry (공유, 신뢰)
+- 클러스터를 구성하는 노드 정보. 전 노드가 같은 yaml을 공유
+- 노드별: alias, libp2p peer ID, 오버레이 IPv6, 태그, (공개 노드라면) endpoints, (릴레이라면) `relay.enabled`
+- underlay 규칙: 기관망 경계를 UDP로 넘을 때 패널티가 걸리는 문제를 피하기 위한 용도만 지원
+  - 형태: `local_tags` + 상대 주소 CIDR 조건 → `deny_transports: [quic]`
+  - 평가: 매칭되는 모든 규칙의 deny를 합집합으로 적용
+  - 상대 주소 = dial하려는 multiaddr의 IP (DNS multiaddr이면 해석 후의 실제 IP), inbound는 관측된 remote IP. outbound와 inbound에 일관되게 적용
+  - fwd에서는 각 구간의 출발 노드가 자기 규칙을 적용 (5.2)
+- relay_policy: fwd 경로에 쓸 수 있는 릴레이를 class(태그 AND 조건)로 제약. 예: 과금되는 VPS 릴레이는 bulk에서 제외
+
+```yaml
+version: 1
+revision: 42
+network:
+  name: private-mesh
+  ipv6_prefix: 'fd00:1234:5678::/64'
+  domain: mesh            # alias 도메인: <alias>.mesh
+nodes:
+  lab-01:
+    peer_id: '<actual peer ID>'
+    ipv6: 'fd00:1234:5678::1'
+    tags: [lab, storage, unmetered, udpwall]
+  home-01:
+    peer_id: '<actual peer ID>'
+    ipv6: 'fd00:1234:5678::2'
+    tags: [home, unmetered]
+  relay-01:
+    peer_id: '<actual peer ID>'
+    ipv6: 'fd00:1234:5678::3'
+    tags: [public, metered]
+    endpoints:
+      - /ip4/203.0.113.10/tcp/4001
+    relay:
+      enabled: true
+  relay-02:
+    peer_id: '<actual peer ID>'
+    ipv6: 'fd00:1234:5678::4'
+    tags: [public, unmetered]
+    endpoints:
+      - /ip4/198.51.100.10/tcp/4001
+      - /ip4/198.51.100.10/udp/4001/quic-v1
+    relay:
+      enabled: true
+
+underlay:
+  defaults:
+    transports: [tcp, quic]
+  rules:
+    - name: udpwall-boundary
+      match:
+        local_tags: [udpwall]
+        remote_ip_not_in: ['10.10.0.0/16']
+      deny_transports: [quic]
+
+relay_policy:
+  classes:
+    control:
+      allowed_tags: [public]
+    bulk:
+      allowed_tags: [public, unmetered]   # AND 조건
+# direct-only class는 없음: listener에 allow_fwd가 없으면 기본이 direct-only
+```
+
+### 1.2 registry 배포와 신뢰
+- **중앙 배포만** (HTTPS URL 또는 파일). 메시 내부 전파는 하지 않음 (네트워크 분할 시 split-brain 회피)
+- 신뢰 근거: **HTTPS 인증서 검증** (소유 도메인, 시스템 Root CA). 별도 서명 없음
+  - TLS 검증을 끄는 옵션은 두지 않음. `http://` source는 거부
+  - 파일 source는 로컬 관리자가 배치한 것으로 보고 신뢰
+- **신뢰 모델**: 중앙 배포 서버와 로컬 캐시를 신뢰함. HTTPS는 받아오는 시점의 서버를 인증하고, revision은 이미 본 revision으로의 롤백을 막음. 전역 최신성이나 배포 서버가 침해된 경우의 무결성은 보장하지 않음
+- revision 처리
+
+| 수신한 registry | 처리 |
+|---|---|
+| revision < 현재 | 거부 |
+| revision = 현재, 내용 동일 | 무시 (no-op) |
+| revision = 현재, 내용 다름 | **충돌로 기록하고 거부** |
+| revision > 현재 | 적용 |
+
+- 마지막으로 검증된 registry를 로컬에 캐시. 기록은 임시 파일 + rename으로 원자적 교체. 기동 시 캐시도 같은 검증을 거침
+- source에 접근할 수 없으면 캐시로 기동. "캐시로 기동했는지"와 "마지막으로 성공한 fetch 시각"을 status에 노출
+- 캐시가 사라진 뒤의 롤백 방지(별도 영속 high-water mark)는 하지 않음
+
+### 1.3 registry 핫 리로드와 revoke
+- 원칙: **새 결정에만 적용**. 범용 reconcile 구조는 만들지 않음
+- 파싱 결과를 불변 스냅샷으로 만들어 `atomic.Pointer[Registry]`로 교체
+- 스냅샷을 읽는 시점
+
+| 판단 | 시점 |
+|---|---|
+| 연결 허용 (ConnectionGater) | 연결 인증 시 |
+| inbound ACL | 세션 admission 시 (1.3 revoke 규칙 참고) |
+| listener / relay 정책 | 경로 선택 시 |
+| DNS 응답 | 질의 시 |
+| 기존 세션 | 재평가하지 않음 (identity revoke만 예외) |
+
+- 태그나 ACL 변경은 기존 세션을 유지함
+- **revoke** (노드 삭제 / peer_id 변경)
+  - `ClosePeer`만으로는 부족함: fwd 세션은 목적지와 libp2p 연결이 없기 때문
+  - 모든 노드가 **인증된 peer 기준 활성 세션 색인**을 유지함
+
+    ```go
+    type Session struct {
+        SourcePeer peer.ID   // 인증된 상대 (목적지 입장) 또는 자신 (출발지 입장)
+        TargetPeer peer.ID
+        Path       []peer.ID // fwd 경로상의 릴레이
+        Close      func() error
+    }
+    ```
+
+  - revoke 시: gater 차단 → `ClosePeer` → 색인에서 해당 peer가 source / target / path에 있는 세션을 모두 종료. 릴레이도 자기가 중계 중인 fwd 중 해당 peer가 낀 것을 종료
+  - **admission 경쟁 방지**: 세션 등록(색인 추가)과 스냅샷 교체 + revoke 처리를 같은 락 아래에서 수행. 등록 시점에 **최신 스냅샷**으로 membership을 다시 확인하므로, 낡은 스냅샷으로 경로를 고른 세션도 revoke된 peer와는 등록되지 않음
+  - 보장 범위: 새 registry를 받은 각 노드에서의 즉시 revoke. 네트워크 분할 중 전 노드의 동시 revoke는 보장하지 않음
+- 릴레이 집합 변경 → reservation / 연결 매니저에 통지
+- 자기 항목(peer_id, ipv6) 변경 → 리로드 거부, 재시작 필요 로그
+
+### 1.4 로컬 구성
+다른 노드가 알 필요 없는 정보: 프론트엔드, inbound 접근 제어, 서비스, (릴레이라면) 릴레이 제한.
+
+```yaml
+node:
+  alias: lab-01
+  private_key: /etc/gomesh/identity.key
+
+registry:
+  source: https://example.com/registry.yaml
+  cache: /var/lib/gomesh/registry.cache.yaml
+
+control:
+  socket: /run/gomesh/control.sock   # CLI ↔ 데몬 관리 통로 (dial/rsh 세션 요청, status 등). 모드 0660
+  group: gomesh                      # 소켓 소유 그룹. 생략하면 gomesh
+
+cli:
+  policy:                            # CLI pipe 프론트엔드(gomesh dial / rsh) 세션의 경로 정책. listener policy와 같은 구조
+    allow_fwd: bulk
+
+listeners:
+  - name: local-socks
+    type: socks5
+    listen: '127.0.0.1:1080'
+    policy:
+      allow_fwd: bulk          # direct 실패 시 bulk class 릴레이로 fwd 허용
+      bandwidth: unlimited
+  - name: restricted-socks
+    type: socks5
+    listen: '0.0.0.0:1081'
+    auth: {type: userpass, credentials_file: /etc/mesh/users}   # 파일 모드 0600
+    policy:
+      # allow_fwd 없음 → direct(DCUtR 포함)만 허용
+      bandwidth: 10Mbps
+      max_sessions: 32
+  - name: garage-rpc
+    type: tcp
+    listen: '127.0.0.1:3901'
+    target:
+      peer: home-01
+      port: 3901
+    # policy 생략 → direct만 허용
+  - name: mesh-dns
+    type: dns
+    listen: '127.0.0.1:1053'   # 5353은 mDNS와 충돌하므로 쓰지 않음
+
+# 수신 측 접근 제어. 기본 deny-all. 매칭되는 규칙이 하나라도 있으면 허용
+inbound:
+  - name: garage
+    proto: tcp
+    ports: ['3900-3910']
+    from_peers: [home-01]
+  - name: everything-from-lab
+    proto: [tcp, udp]
+    ports: ['0-65535']          # allow-all
+    from_tags: [lab]
+  - name: borg
+    services: [borg]
+    from_tags: [lab]
+  # status 서비스는 기본으로 registry 멤버 전체에 허용됨. 제한하려면 규칙으로 덮어씀
+  # - name: status
+  #   services: [status]
+  #   from_tags: [lab]
+
+services:
+  - name: borg
+    type: subprocess
+    command: [/usr/bin/borg, serve, --restrict-to-repository, /backup/repo]
+
+# 릴레이 노드에서만 의미 있음. 다른 노드는 status 서비스로 조회
+relay_service:
+  limits:
+    bandwidth: 20Mbps        # 릴레이 전체 합산
+    per_session_bandwidth: 5Mbps
+    max_sessions: 64
+```
+
+- 대역폭·세션 제한의 정의 (listener와 `relay_service` 공통)
+  - `bandwidth`, `max_sessions`: **해당 listener(또는 릴레이) 전체 합산**
+  - 대역폭은 **방향별** 제한이고 **payload 바이트** 기준 (프로토콜 오버헤드 제외). application 레벨 token bucket이므로 물리 회선 사용량의 엄밀한 제한은 아님
+- `from_tags`, `from_peers`는 **인증된 peer ID**와 registry 태그로 판단
+
+## 2. 오버레이 주소와 프론트엔드
+
+### 2.1 주소
+- 목적지 표기는 두 가지
+  - 오버레이 IPv6: `[fd00:1234:5678::2]:3901` → home-01의 localhost:3901
+  - alias 도메인: `home-01.mesh:3901` → 동일
+- 목적지 쪽에서 실제로 연결하는 대상은 항상 그 노드의 localhost (`127.0.0.1` / `::1`)
+- 그 외 목적지로 SOCKS5 요청이 오면 reply `0x02 (not allowed by ruleset)`
+
+### 2.2 프론트엔드
+속성(정책)을 달리해서 여러 개를 열 수 있음. 예: 대역폭 제한된 공개 SOCKS5, 제한 없는 localhost SOCKS5, direct만 쓰는 RPC 포워딩.
+
+1. **CLI pipe** (`gomesh dial` / `gomesh rsh`)
+   - stdin/stdout 기반 RPC용 (borg serve 등)
+   - CLI는 libp2p host를 띄우지 않고 **데몬 control socket을 경유** (identity 공유 문제 회피). control socket은 관리 통로일 뿐이고, CLI 세션의 경로 정책은 `cli.policy`
+   - control socket 접근 = 파일 권한 (모드 0660, 그룹 gomesh). 그룹 멤버는 모두 같은 권한
+   - **stdout은 데이터 전용**, 로그와 오류는 stderr
+   - `gomesh dial <peer> <service>`: stdin/stdout을 원격 서비스에 연결
+   - `gomesh rsh --service <svc> <host> [ignored args...]`: ssh 호환. 첫 비옵션 인자를 host로 쓰고 나머지(원격 명령)는 무시. ssh 옵션 형태의 인자(`-o ...` 등)는 무시
+     ```sh
+     export BORG_RSH="gomesh rsh --service borg"
+     export BORG_REPO="ssh://lab-01/backup/repo"
+     ```
+   - 종료: 정상 EOF면 exit 0, 세션 reset·거부·경로 실패면 0이 아닌 코드 (원인별 코드 구분)
+   - 서버 측 `services.<name>`이 세션마다 subprocess를 띄워 stdio를 연결. 명령은 서버 구성에 고정
+     - 클라이언트 stdin EOF → subprocess stdin close (half-close 전달)
+     - subprocess stdout EOF → 세션 쓰기 방향 close
+     - 세션 reset 또는 revoke → SIGTERM, 유예 후 SIGKILL. 프로세스 그룹 단위로 회수해서 orphan을 남기지 않음
+     - subprocess stderr는 서버 로그로 보냄 (세션으로 전달하지 않음)
+2. **SOCKS5**: CONNECT + UDP ASSOCIATE. tun2socks와 함께 TUN으로도 사용 가능
+   - username/password는 평문이므로, 공개 listener는 신뢰된 네트워크나 별도 암호화 경로로 접근을 제한함. credential 파일은 0600, 인증 실패는 출발 IP별 rate limit
+   - **UDP ASSOCIATE** (RFC 1928은 데이터그램마다 목적지를 지정함)
+
+     ```
+     SOCKS5 UDP association
+       ├── home-01  → UDP 스트림 #1 (direct)
+       ├── lab-02   → UDP 스트림 #2 (fwd via R1)
+       └── relay-01 → UDP 스트림 #3 (direct)
+     ```
+
+     - association 안에서 **목적지 peer별로 스트림을 하나씩** 만들고 재사용. 각 스트림은 처음 고른 경로에 고정
+     - SOCKS5 제어 TCP 연결이 끊기면 association의 모든 스트림과 UDP 소켓을 닫음
+     - 클라이언트 UDP 송신자가 그 association 소속인지 검증 (ASSOCIATE 요청 시 주소와 제어 연결의 출발 IP 기준)
+     - 데이터그램마다 목적지 주소·포트를 검증하고, 수신 측도 포트별 inbound ACL을 적용
+     - 응답은 원래 출발 주소(오버레이 IPv6:port)를 SOCKS5 UDP 헤더로 복원해서 돌려줌
+     - `FRAG != 0`인 데이터그램은 폐기
+     - association 수, association당 스트림 수에 상한과 idle timeout
+     - v1 제약: 신뢰성 있는 스트림 위로 UDP를 보내므로 원래 UDP의 손실·순서 특성이 보존되지 않음. 재전송과 head-of-line blocking이 생길 수 있음
+3. **TCP 포워딩** (`type: tcp`, 고정 target)
+4. **DNS** (`type: dns`): `.mesh` 전용 권한 응답 서버 (TUN 사용 시 이름 해석용)
+   - 등록된 alias의 AAAA → 오버레이 IPv6. 등록된 alias의 다른 타입 → NODATA
+   - `.mesh` 아래 미등록 이름 → NXDOMAIN
+   - `.mesh` 밖의 질의 → REFUSED (재귀 질의 없음)
+   - registry 스냅샷을 질의 시점에 읽으므로 핫 리로드가 자동 반영
+   - OS 연동은 운영 설정 (예: systemd-resolved `resolvectl dns tun0 127.0.0.1:1053`, `resolvectl domain tun0 '~mesh'`)
+   - 제약: 오버레이가 IPv6 전용이라 IPv4 전용 앱은 TUN 경로로 사용 불가
+
+## 3. 세션 프로토콜
+- **세션** = 프론트엔드 요청 1건 (SOCKS5 CONNECT, tcp listener accept, `gomesh dial` 각 1건. UDP ASSOCIATE는 목적지 peer별 스트림 1개씩)
+- 세션 수립 시점에 정책으로 경로를 정하고(4장), 세션은 그 경로에 고정됨
+
+| ID | 방향 | 용도 |
+|---|---|---|
+| `/gomesh/tcp/1` | 클라이언트 → 목적지 | 목적지 localhost:port로 TCP 중계 |
+| `/gomesh/udp/1` | 클라이언트 → 목적지 | UDP (목적지 peer 하나에 고정된 스트림) |
+| `/gomesh/service/1` | 클라이언트 → 목적지 | 이름 있는 서비스 (subprocess stdio) |
+| `/gomesh/status/1` | 아무 노드 → 아무 노드 | 노드 상태 조회 (6장) |
+| `/gomesh/fwd/1` | 클라이언트/릴레이 → 릴레이 | 애플리케이션 레벨 중계 요청 (5장) |
+| `/gomesh/fwd-in/1` | 릴레이 → 목적지 | 릴레이가 목적지로 전달 |
+
+- 요청 헤더: length-prefixed (uvarint 길이 + 본문). **최대 헤더 크기 4KiB**, 초과 시 reset. 필드: target port 또는 service name
+- 헤더는 정확한 길이만큼만 읽음 (bufio로 읽고 원본 스트림을 넘기면 버퍼에 먹힌 바이트가 유실됨)
+- fwd 경로에서는 libp2p 프로토콜 협상이 구간마다 따로 일어나므로, **e2e 채널 안의 첫 헤더로 세션 종류(tcp / udp / service / status)를 지정**함
+- UDP 프레임: `[len u16 BE][port u16 BE][payload]`
+  - `len` = payload 길이 (port 필드 제외). 최대 payload 65507바이트
+  - port는 송신 시 목적지 포트, 수신(응답) 시 출발 포트
+  - 잘못된 프레임(길이 초과, 잘린 프레임)이면 스트림 reset
+- 응답 코드
+  - 세션: `OK` / `DENIED`(inbound ACL) / `NO_SUCH_SERVICE` / `CONNECT_REFUSED`
+  - fwd 경로: `TARGET_NOT_CONNECTED` / `NEXT_HOP_NOT_CONNECTED` / `RELAY_OVERLOADED` / `RELAY_POLICY_DENIED` / `NO_ROUTE` / `HANDSHAKE_TIMEOUT`
+  - 중간 릴레이의 경로 설정 결과와 목적지의 세션 admission 결과는 별개. **세션 성공은 목적지의 인증, ACL, 서비스 연결이 끝난 뒤에만 반환**
+- **목적지의 세션 admission 순서** (direct와 fwd 공통)
+  1. 헤더 수신 및 크기 검증
+  2. (fwd) e2e Noise handshake 완료. `fwd-in`을 보낸 직접 상대가 registry 릴레이인지 확인
+  3. (fwd) **인증된 remote peer ID == 헤더의 `src`** 확인
+  4. **최신 스냅샷** 기준 registry membership과 inbound ACL 검사 (인증된 peer ID로)
+  5. 세션 색인 등록 (1.3 락 아래) → localhost 연결 또는 subprocess 실행
+- 스트림 추상화: 단순 `io.ReadWriteCloser`로는 부족함. direct 스트림과 fwd e2e 채널이 같은 의미론을 제공해야 함
+  - `Read`, `Write`, `CloseWrite`(half-close), `Close`, `Reset`(abort), `SetDeadline`
+  - fwd e2e 채널의 `CloseWrite`는 Noise 출력 flush 후 하위 스트림의 `CloseWrite`로 전달
+- **버전 호환**: 프로토콜 ID의 버전(`/1`)으로 구분하고, 헤더의 모르는 필드는 무시. registry에 버전 정보는 두지 않음
+
+## 4. 경로 선택
+
+### 4.1 데이터 평면과 시그널링 분리
+- **circuit v2**: stock limit(2분 / 128KiB) 그대로, **DCUtR 시그널링 전용**
+- **relayed 데이터는 전부 `/gomesh/fwd`** (5장)
+- 이유 [실측 1]: 현재 libp2p dial 경로에서는 peer당 relayed 연결이 사실상 1개라 세션별 릴레이 선택이 불가능, circuit v2 relay에는 대역폭 shaping이 없음, stock limit에 걸리면 relayed 연결 전체가 reset됨
+
+### 4.2 세션 수립 알고리즘
+1. 목적지와 **direct 연결**이 있으면 그 연결에 `conn.NewStream()` + multistream 협상 (`host.NewStream()`은 연결을 임의로 고르므로 쓰지 않음)
+   - direct 판별은 **circuit 경유 여부**로 함 (multiaddr에 `p2p-circuit`가 있거나 `Transport().Proxy()`). `Limited` 플래그로 판별하지 않음: limit 없는 circuit 연결도 `limited=false`임 [실측 1]
+   - direct 연결이 여러 개면 QUIC 우선 (underlay가 허용하는 경우)
+2. 없으면 direct dial (registry endpoints + identify로 알게 된 주소, underlay 규칙 적용)
+   - 실패 시 circuit v2 시그널링 연결을 만들고 DCUtR. grace 5초 대기
+   - **같은 목적지에 대한 동시 direct dial / DCUtR 시도는 peer별 singleflight로 합침**. 최종 fwd 대체 여부는 각 요청의 정책으로 따로 판단
+   - 반복 실패하는 peer는 짧은 negative cache (backoff)
+3. 여전히 direct가 없을 때
+   - 정책에 `allow_fwd`가 없으면 (기본) → 실패 (SOCKS reply `0x04 Host unreachable`, `gomesh dial`은 exit code)
+   - `allow_fwd: <class>`가 있으면 → class를 만족하는 릴레이 경로로 fwd. 경로는 탐색 결과(6.2)로 정하고, 우선순위는 릴레이 status의 여유 대역폭 등
+   - 즉 **fwd는 프론트엔드 정책(listener, `cli`) 단위 opt-in**, 기본은 DCUtR 성립을 강제
+4. 세션은 수립된 경로에 고정. 이후 DCUtR가 성공해도 이전(migration)하지 않음
+- 시간 상수 (코드 상수, v1에서는 설정 항목 아님): `DirectDialTimeout` 1.5초 (DCUtR 내부), DCUtR grace 5초, **세션 수립 전체 deadline 12초**. DCUtR의 `DirectDialTimeout`과 세션 전체 deadline은 별개
+
+### 4.3 DCUtR 설정
+- 기관망 경계를 넘는 경우에도 **TCP DCUtR 강제가 기본** (경계 QUIC 금지 유지). 기관망 ↔ NAT 뒤 외부 노드 TCP punch 25/25 성공 [실측 3]. 단, 테스트한 NAT 조합에 한한 결과임
+- `holepunch.DirectDialTimeout(1500ms)`: 기본값(10s)에서는 성립까지 5–10초, 1.5초로 하면 약 2.5초 [실측 3]
+- `observedaddrs.ActivationThresh = 1` (기본 4): 소규모 메시에서는 관측자가 릴레이뿐이라 기본값으로는 NAT 뒤 노드의 공인 주소가 활성화되지 않음
+  - 기본값이 4인 이유는 (1) 검증되지 않은 관측 주소로 인한 주소 오염 방지, (2) NAT 매핑 유형 확인
+  - (1)은 ConnectionGater가 registry 멤버만 허용하므로 크게 줄어들지만 사라지지는 않음. 침해된 멤버가 잘못된 주소를 알려 불필요한 dial이나 가용성 저하를 일으킬 수 있음. **peer ID 인증과 주소 신뢰는 별개**로 봄
+  - (2)는 남음: symmetric NAT 노드도 주소를 광고하고, punch가 실패한 뒤 fwd로 넘어감 (시간 손실만)
+- **NAT 뒤 노드의 릴레이 연결 전송 방식**: 관측 주소는 릴레이와 연결한 전송 방식으로만 얻고, 현재 libp2p dial 경로로는 같은 릴레이와 TCP·QUIC 연결을 동시에 유지할 수 없음 (프로토콜 자체의 제약은 아님) [실측 3]
+  - 연결 가능한 릴레이가 2개 이상이면 **TCP 릴레이 하나, QUIC 릴레이 하나 이상으로 나눠 붙음** → 두 관측 주소 모두 확보
+  - 릴레이가 1개뿐이면 TCP (기관망 노드와의 punch에 TCP가 필수)
+- symmetric NAT 상대: 기관망 노드(stateful 방화벽, 사실상 포트까지 보는 필터링)와는 punch 불가로 간주. symmetric ↔ symmetric도 불가. 이런 쌍은 `allow_fwd` 필요
+  - libp2p DCUtR는 포트 예측을 하지 않음
+
+### 4.4 연결 유지
+- **connection과 reservation은 별개 상태로 관리**
+  - fwd에 필요한 것은 릴레이와 목적지 사이의 **사용 가능한 연결**
+  - reservation은 DCUtR용 (circuit 시그널링 연결을 받을 수 있게 함)
+  - 연결 재수립, reservation 갱신, backoff, 연결 보호를 각각 관리
+- 일반 노드: 모든 relay 노드에 **연결 + reservation 상시 유지**. 닿지 않는 릴레이는 backoff하며 계속 재시도
+- 릴레이끼리: **연결만 상시 유지** (reservation 없음). 다단 fwd와 탐색의 전제. underlay 규칙이 허용하면 QUIC 우선
+- 상시 연결은 connmgr `Protect`로 보호 (connection manager가 임의로 정리하지 않도록)
+- 릴레이가 아닌 노드끼리는 상시 연결하지 않음. 활성 세션이 없는 direct 연결은 idle timeout 후 정리
+- keepalive [실측 6]
+  - **QUIC keepalive 10초** (libp2p 기본 15초. 기관망 방화벽 UDP 유휴 만료가 약 18초라 여유 확보). `quicreuse` 설정으로 조정
+  - TCP는 yamux keepalive 기본 30초 유지 (기관망 TCP 유휴 만료 20–30분)
+- 노드마다 닿는 릴레이가 다를 수 있음 (예: 기관망에서 특정 릴레이 IP 차단) [실측 2]. 릴레이끼리의 완전 연결은 운영 목표이지 보장된 불변조건이 아님. 부분 장애를 정상 상태로 취급
+
+## 5. 애플리케이션 레벨 중계 (`/gomesh/fwd`)
+
+### 5.1 동작
+```
+ A ── /gomesh/fwd {target, src, hops[]} ──> R ── /gomesh/fwd-in {src} ──> B
+ A <═══════════════ e2e Noise XX (A↔B, peer ID 상호 인증) ═══════════════> B
+ R은 두 스트림을 양방향으로 이어붙이며 token bucket으로 shaping
+```
+- R은 이미 연결을 유지 중인 peer에게만 전달 (`WithNoDial`. 일반 노드는 4.4에 따라 릴레이에 상시 연결되어 있음)
+- **인증**
+  - 송신 측: `SecureOutbound(expectedPeer)`가 상대 static key와 기대한 target peer ID의 일치를 검증함 (불일치면 handshake 실패)
+  - 수신 측: 3장의 admission 순서를 따름. `src`는 인증 전까지 주장일 뿐이며, ACL은 **인증된 peer ID**로 판단
+  - `fwd-in`은 registry 릴레이에게서 온 것만 받음
+- e2e Noise로 릴레이는 페이로드를 볼 수 없음 (통신 쌍 메타데이터는 보임). circuit v2와 같은 수준
+- fwd가 circuit v2 대비 추가하는 것: 세션별 릴레이 선택, 릴레이 측 shaping, 다단 경로
+- 대역폭·세션 제한은 릴레이 로컬 구성(`relay_service.limits`)으로 릴레이가 직접 강제
+- 릴레이 측 자원 제한 (코드 상수 또는 `relay_service.limits`)
+  - 최대 헤더 크기 4KiB (3장)
+  - 다음 구간 스트림 오픈 deadline, e2e handshake deadline (목적지 측)
+  - 최대 대기(pending) 세션 수, 출발 peer별 동시 세션 수
+  - fwd 세션 idle timeout: 길게 잡음 (borg처럼 오래 유휴인 서비스와 호환)
+  - libp2p Resource Manager의 연결·스트림·메모리 제한 설정
+- 비용: 이중 암호화(구간 + e2e) CPU, 세션당 수립 지연(스트림 오픈 + Noise XX ≈ 경로 RTT 1.5–2배) [실측 5]
+- **fwd 목적지가 릴레이 자신이면** 그 릴레이가 직접 세션을 처리함 (status 질의 등)
+- 재시도: 경로 설정 단계(handshake 전)의 실패는 다음 후보 경로로 재시도. **목적지에서 서비스 실행이 시작된 뒤에는 자동 재시도하지 않음**
+
+### 5.2 다단 릴레이 (v1 포함, 릴레이 최대 2개)
+- 릴레이는 `hops`에서 다음 단계를 꺼내 `/gomesh/fwd`로 넘기고, 비어 있으면 목적지로 `/gomesh/fwd-in`
+- `src`: 클라이언트에게서 직접 받은 첫 릴레이는 헤더 값을 무시하고 실제 상대 peer ID로 채움. registry의 `relay.enabled` 노드에게서 받은 경우에만 헤더 값을 전달. 거짓이어도 목적지의 e2e 검증(3장 admission 3단계)에서 걸림 [실측 5b]
+- 다음 단계는 registry의 relay 노드만 허용 (릴레이가 일반 노드에게 새로 dial하지 않음)
+- 루프 방지: hops 수 상한 2, 경로 안에 같은 peer가 두 번 나오면 거부 (자기 자신 포함)
+- **구간마다 전송 방식이 독립적**: 각 구간의 출발 노드가 자기 underlay 규칙으로 정함. 예: `A -TCP(udpwall)- R1 -QUIC- R2 -QUIC- B` [실측 5b]
+- `allow_fwd` class는 경로상의 **모든 릴레이**가 만족해야 함. 각 릴레이는 자기 제한을 각자 적용
+- 얻는 것: 공통으로 닿는 릴레이가 없는 쌍의 도달성, 첫 구간 이후 QUIC 사용, 장거리 구간을 릴레이 사이 회선에 맡김
+- 비용: 지연은 구간 RTT의 합, 처리량은 가장 약한 구간이 결정, 중간 구간이 끊기면 세션도 끊김
+
+### 5.3 세션당 fwd 스트림 1개 (v1)
+- 물리 연결은 구간당 1개(libp2p 연결 위 yamux 스트림)이므로 세션당 비용은 수립 지연뿐
+- (릴레이, peer) 쌍 단위로 묶어 내부 다중화하면 수립 지연은 줄지만, 릴레이가 세션 단위 제한을 걸 수 없고 흐름 제어가 이중이 됨
+- 경로 선택 결과를 3장의 스트림 추상화로 감싸서, 나중에 다중화로 바꿔도 상위 코드는 그대로 둠
+
+## 6. 노드 상태 조회와 탐색
+
+### 6.1 status 서비스
+- **모든 노드가 제공** (`/gomesh/status/1`, fwd 경로에서는 e2e 채널 안의 세션 종류 `status`)
+  - 공통: CPU, 메모리, 서비스 목록과 상태, 현재 연결(상대, direct/fwd, 전송 방식), reservation 현황, registry revision, 캐시 기동 여부, 마지막 registry fetch 성공 시각
+  - 릴레이 추가: 붙어 있는 노드 목록(전송 방식, 연결 시각), 릴레이끼리의 연결, `relay_service.limits`와 현재 사용량
+- 조회는 일반 세션과 같은 경로(direct, fwd, 다단 fwd)로 감. 조회 전용 경로 없음
+- 권한: 기본은 registry 멤버 전체 허용. inbound ACL `services: [status]`로 제한 가능
+- 요청 rate와 응답 크기에 상한
+
+### 6.2 탐색
+- **모든 릴레이에 병렬 질의**
+  - 응답으로 "누가 어느 릴레이에 어떤 전송 방식으로 붙어 있나"를 얻어 경로(한 단계 / 두 단계)를 정함
+  - 병렬이라 지연은 가장 느린 릴레이 하나의 왕복 수준. 충분한 경로를 확보하면 느린 응답을 기다리지 않고 진행할 수 있음
+- **bootstrap 규칙 (재귀 방지)**: status 조회와 경로 탐색이 서로를 부르는 순환을 막음
+  - **릴레이로 가는 경로는 탐색하지 않음**: 연결되어 있으면 direct, 아니면 연결된 아무 릴레이를 거쳐 한 단계 fwd
+  - 탐색 중에는 다른 탐색을 일으키지 않음
+  - 탐색용 질의는 relay_policy의 `control` class를 적용하고, 모든 질의에 deadline과 동시성 상한을 둠
+- 결과는 짧은 TTL로 캐시하되 **힌트로만 취급**. 실제 스트림 개설이 실패하면 다음 후보를 시도
+- 탐색 결과가 없거나 틀렸으면 후보 경로를 순서대로 시도 (`TARGET_NOT_CONNECTED` 등이면 다음). 지금 연결을 유지 중인 릴레이부터. 성공한 조합은 캐시
+- `gomesh status --all`: (1) 모든 릴레이에 병렬 질의 → (2) 각 노드까지 경로를 정해 모든 노드에 병렬 질의 → (3) 전체 연결 구조와 현황 출력
+- 보류 (필요하면 추가): 릴레이끼리 "붙어 있는 노드" 현황을 미리 퍼뜨려 탐색 지연을 없애는 방식. 설정이 아닌 일시적 현황이라 split-brain 문제는 없음
+
+## 7. 운영 / CLI
+- `gomesh keygen`: identity 키 생성 + peer ID 출력
+- `gomesh status [<alias>]`: 자기 노드(또는 지정한 노드)의 status
+- `gomesh status --all`: 전체 연결 구조와 노드별 현황
+- `gomesh dial`, `gomesh rsh`: 2.2 참고
+- 메트릭: 릴레이별 사용량, 세션 수, 경로 종류별 세션 수(direct / fwd 1단 / fwd 2단), DCUtR 성공·실패
+
+## 8. 구현 순서 (v1)
+세션·경로 추상화를 먼저 안정화하고 프론트엔드를 그 위에 얹음. revoke의 핵심 자료구조(세션 색인, admission 락)는 초기 단계에서 구현함.
+
+1. identity, registry(로드, 캐시, 스냅샷, revision 처리), ConnectionGater, direct TCP / service 세션, CLI(`dial` / `rsh` / control socket)
+2. 세션 수명 관리(세션 색인, 스트림 추상화), inbound ACL, admission, revoke 동기화
+3. 연결 매니저(연결·reservation 분리, `Protect`), DCUtR, keepalive, singleflight, 세션 수립 deadline
+4. fwd (한 단계 → 두 단계), e2e Noise, shaping, timeout, 오류 코드
+5. status, 탐색 bootstrap, TTL 캐시, 대체 경로 시도
+6. SOCKS5 (CONNECT, UDP ASSOCIATE), TCP 포워딩, DNS
+7. 핫 리로드 통합, 메트릭, 장애 복구와 운영 테스트
+- 이후: macOS / Windows 클라이언트
+
+## 9. 남은 검증 항목
+- symmetric NAT 상대의 실제 동작 (테스트 노드 없음, 현재는 가정)
+- UDP ASSOCIATE를 fwd로 보내는 경로, status 탐색과 부분 장애 처리 (설계만 있고 미실행)
+- 여러 흐름이 동시에 있을 때의 shaping 정확도 (PoC는 단일 흐름 위주)
+- fwd 처리량 저하의 원인 (이중 암호화 CPU 비용은 추정. CPU profiling으로 확인 필요)
+- QUIC keepalive 10초에서 기관망 장시간 유지
+- 실제 borg가 넘기는 ssh 옵션·인자 형태와 `gomesh rsh` 파서의 호환성
+- `resolvectl`의 별도 포트 지정과 loopback DNS / TUN 연동
