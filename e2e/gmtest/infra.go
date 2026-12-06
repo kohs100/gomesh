@@ -262,6 +262,9 @@ func (s *suite) prepare(ctx context.Context) error {
 	if err := s.build(ctx); err != nil {
 		return err
 	}
+	if err := s.buildTun2socks(ctx); err != nil {
+		return err
+	}
 	for _, n := range s.nodes {
 		output, err := s.gomesh("keygen", n.alias+".key").Output()
 		if err != nil {
@@ -410,6 +413,10 @@ func (s *suite) startDaemons(ctx context.Context) error {
 				return err
 			}
 			s.local[n.alias] = cmd
+			// Recorded so that `gmtest stop` can find daemons left by -keep.
+			if err := os.WriteFile(filepath.Join(s.out, n.alias+".pid"), fmt.Appendf(nil, "%d\n", cmd.Process.Pid), 0644); err != nil {
+				return err
+			}
 		}
 	}
 	return nil
@@ -429,6 +436,7 @@ func (s *suite) teardown() {
 			syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
 		}
 	}
+	s.stopHost(ctx, "") // daemons from an earlier -keep run, by pid file
 	logs := filepath.Join(s.out, "logs")
 	os.MkdirAll(logs, 0755)
 	for _, host := range s.hosts {

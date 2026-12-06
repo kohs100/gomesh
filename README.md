@@ -220,6 +220,7 @@ ssh로 접근 가능한 실제 호스트에 데몬을 배포하고, 로컬에서
 ```sh
 cp e2e/hosts.example.json e2e/hosts.json     # 실제 호스트로 수정
 go run ./e2e/gmtest run                      # -keep: 끝난 뒤에도 메시 유지
+go run ./e2e/gmtest stop                     # -keep으로 남긴 메시 정리 (로그 수집 포함)
 ```
 
 필요한 호스트 구성:
@@ -233,7 +234,8 @@ go run ./e2e/gmtest run                      # -keep: 끝난 뒤에도 메시 �
 | `nat` | NAT 뒤 호스트. underlay 규칙으로 `relay_far`에만 붙게 함 |
 
 - 각 호스트의 `~/gomesh-e2e`를 지우고 새로 설치함. 테스트 백엔드는 47101–47104 포트(loopback)를 씀
-- 다루는 시나리오: 경로 종류별 세션(direct, DCUtR, fwd 1단, 릴레이 대상 bootstrap, fwd 2단), 대용량 전송, SOCKS CONNECT / UDP ASSOCIATE, TCP 포워딩, DNS, direct 전용 정책, ACL과 종료 코드, 인증 실패 폭주, accept EMFILE 복구, 끊긴 direct 연결에서 fwd로 대체, 수신 전용 UDP 세션의 idle 유지, registry revoke
+- 다루는 시나리오: 경로 종류별 세션(direct, DCUtR, fwd 1단, 릴레이 대상 bootstrap, fwd 2단), 대용량 전송, SOCKS CONNECT / UDP ASSOCIATE, TCP 포워딩, DNS, TUN 경로(tun2socks), direct 전용 정책, ACL과 종료 코드, 인증 실패 폭주, accept EMFILE 복구, 끊긴 direct 연결에서 fwd로 대체, 수신 전용 UDP 세션의 idle 유지, registry revoke
+- TUN 경로 테스트는 root 없이 돌아감. `pasta`로 만든 네트워크 네임스페이스 안에 `tun0`을 만들고 `fd00:e2e::/64`만 그쪽으로 보냄. 그 안에서 tun2socks(`go install`로 빌드, 이 모듈의 의존성은 아님)가 로컬 노드의 SOCKS5로 넘기고, 일반 TCP/UDP 클라이언트와 DNS 조회가 오버레이 주소로 그대로 동작하는지 확인함. `pasta`가 없으면 건너뜀
 - `lab` 호스트에 일시적으로 nftables 테이블(`inet gomesh_e2e`)을 추가하고 테스트가 끝나면 지움
 - 결과는 `e2e/out/report.txt`, 각 호스트 로그는 `e2e/out/logs/`
 

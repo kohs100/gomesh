@@ -1,6 +1,7 @@
 // Command gmtest is gomesh's end-to-end suite on real hosts.
 //
 //	go run ./e2e/gmtest run [-hosts e2e/hosts.json] [-out DIR] [-keep]
+//	go run ./e2e/gmtest stop    # stop a mesh left running by -keep
 //
 // It builds gomesh for each host, installs it under ~/gomesh-e2e on the
 // ssh hosts named in the hosts file, starts every daemon plus loopback test backends,
@@ -14,6 +15,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -26,6 +28,13 @@ import (
 )
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "tun-client" {
+		if err := tunClient(os.Args[2:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if len(os.Args) >= 2 && os.Args[1] == "helper" {
 		if err := helper(os.Args[2:]); err != nil {
 			fmt.Fprintln(os.Stderr, err)
@@ -33,11 +42,11 @@ func main() {
 		}
 		return
 	}
-	if len(os.Args) < 2 || os.Args[1] != "run" {
-		fmt.Fprintln(os.Stderr, "usage: gmtest run [-hosts FILE] [-out DIR] [-keep] | gmtest helper <kind> <addr>")
+	if len(os.Args) < 2 || (os.Args[1] != "run" && os.Args[1] != "stop") {
+		fmt.Fprintln(os.Stderr, "usage: gmtest run|stop [-hosts FILE] [-out DIR] [-keep] | gmtest helper <kind> <addr>")
 		os.Exit(2)
 	}
-	flags := flag.NewFlagSet("run", flag.ExitOnError)
+	flags := flag.NewFlagSet(os.Args[1], flag.ExitOnError)
 	hostsPath := flags.String("hosts", "e2e/hosts.json", "host and address configuration")
 	out := flags.String("out", "e2e/out", "local work directory (wiped first)")
 	keep := flags.Bool("keep", false, "leave the mesh running after the tests")
@@ -52,10 +61,15 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(2)
 	}
+	if os.Args[1] == "stop" {
+		// Stop a mesh left running by `run -keep`, and collect its logs.
+		newSuite(hosts, abs).teardown()
+		return
+	}
 	os.Exit(run(hosts, abs, *keep))
 }
 
-func run(hosts hostsFile, out string, keep bool) int {
+func newSuite(hosts hostsFile, out string) *suite {
 	s := &suite{conf: hosts, out: out, nodes: topology(hosts), byName: map[string]*node{}, local: map[string]*exec.Cmd{}, report: &report{}}
 	for _, n := range s.nodes {
 		s.byName[n.alias] = n
@@ -63,6 +77,11 @@ func run(hosts hostsFile, out string, keep bool) int {
 			s.hosts = append(s.hosts, n.host)
 		}
 	}
+	return s
+}
+
+func run(hosts hostsFile, out string, keep bool) int {
+	s := newSuite(hosts, out)
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 	step := func(name string, fn func() error) bool {
@@ -111,6 +130,22 @@ func run(hosts hostsFile, out string, keep bool) int {
 	r.run("dns", s.testDNS)
 	r.run("socks-udp", s.testSocksUDP)
 	r.run("udp-ipv6-loopback", s.testUDPIPv6Loopback)
+	if _, err := exec.LookPath("pasta"); err != nil {
+		r.run("tun", func() (string, error) { return "", fmt.Errorf("%w: pasta not installed", errSkip) })
+	} else {
+		results, err := s.testTUN([]string{"lab", "lab-iso", "nat"})
+		for _, res := range results {
+			r.run(res.Name, func() (string, error) {
+				if !res.OK {
+					return "", errors.New(res.Detail)
+				}
+				return res.Detail, nil
+			})
+		}
+		if err != nil {
+			r.run("tun/client", func() (string, error) { return "", err })
+		}
+	}
 	r.run("direct-only-policy", s.testDirectOnly)
 	r.run("acl-and-exit-codes", s.testACLAndExitCodes)
 	r.run("socks-auth-flood", s.testAuthFlood)
