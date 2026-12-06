@@ -1,0 +1,167 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"gomesh/internal/identity"
+	"gomesh/internal/mesh"
+)
+
+const defaultSocket = "/run/gomesh/control.sock"
+
+func run(ctx context.Context, args []string) error {
+	socket := os.Getenv("GOMESH_CONTROL_SOCKET")
+	if socket == "" {
+		socket = defaultSocket
+	}
+	if len(args) == 0 {
+		return usage()
+	}
+	switch args[0] {
+	case "keygen":
+		if len(args) != 2 {
+			return usage()
+		}
+		id, err := identity.Generate(args[1])
+		if err != nil {
+			return err
+		}
+		fmt.Println(id)
+		return nil
+	case "serve":
+		if len(args) != 2 {
+			return usage()
+		}
+		return serve(ctx, args[1])
+	case "status":
+		if len(args) > 2 {
+			return usage()
+		}
+		alias := ""
+		if len(args) == 2 {
+			alias = args[1]
+		}
+		return mesh.ReadStatus(ctx, socket, alias, alias == "--all", os.Stdout)
+	case "dial":
+		if len(args) != 3 {
+			return usage()
+		}
+		return mesh.DialService(ctx, socket, args[1], args[2], os.Stdin, os.Stdout)
+	case "rsh":
+		alias, service, err := rshArgs(args[1:])
+		if err != nil {
+			return err
+		}
+		return mesh.DialService(ctx, socket, alias, service, os.Stdin, os.Stdout)
+	default:
+		return usage()
+	}
+}
+
+func usage() error {
+	return errors.New("usage: gomesh keygen <key-file> | serve <config.yaml> | status [<alias>|--all] | dial <peer> <service> | rsh --service <service> <host>")
+}
+
+func rshArgs(args []string) (alias, service string, err error) {
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--service":
+			i++
+			if i == len(args) {
+				return "", "", usage()
+			}
+			service = args[i]
+		case strings.HasPrefix(arg, "--service="):
+			service = strings.TrimPrefix(arg, "--service=")
+		case arg == "--":
+			i++
+			if i == len(args) {
+				return "", "", usage()
+			}
+			arg = args[i]
+			fallthrough
+		case !strings.HasPrefix(arg, "-"):
+			_, host, found := strings.Cut(arg, "@")
+			if found {
+				arg = host
+			}
+			if arg == "" || service == "" {
+				return "", "", usage()
+			}
+			return arg, service, nil
+		case len(arg) == 2 && strings.ContainsRune("BbcDEeFIiJLlmOoPpQRSWw", rune(arg[1])):
+			i++
+		}
+	}
+	return "", "", usage()
+}
+
+func serve(ctx context.Context, path string) error {
+	cfg, err := mesh.LoadConfig(path)
+	if err != nil {
+		return err
+	}
+	node, err := mesh.Start(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	defer node.Close()
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	reload := make(chan os.Signal, 1)
+	signal.Notify(reload, syscall.SIGHUP)
+	defer signal.Stop(reload)
+	go func() {
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-reload:
+			case <-ticker.C:
+			}
+			if err := node.Refresh(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("registry refresh: %v", err)
+			}
+		}
+	}()
+	results := make(chan error, 2)
+	go func() { results <- node.ServeControl(ctx) }()
+	go func() { results <- node.ServeListeners(ctx) }()
+	err = <-results
+	cancel()
+	return errors.Join(err, <-results)
+}
+
+func main() {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		code := 1
+		var dial *mesh.DialError
+		if errors.As(err, &dial) {
+			switch dial.Code {
+			case "PATH_FAILED":
+				code = 2
+			case "DENIED":
+				code = 3
+			case "NO_SUCH_SERVICE", "CONNECT_REFUSED":
+				code = 4
+			case "RESET":
+				code = 5
+			}
+		}
+		os.Exit(code)
+	}
+}

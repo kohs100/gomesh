@@ -1,0 +1,244 @@
+# gomesh
+
+go-libp2p 기반의 소규모 프라이빗 메시 네트워크. 각 노드의 localhost 서비스를 다른 노드에서 SOCKS5, TCP 포워딩, stdin/stdout 파이프로 쓸 수 있게 함.
+
+- 노드끼리는 가능하면 **직접 연결** (direct dial, 안 되면 릴레이를 통한 DCUtR hole punching)
+- 직접 연결이 안 되는 쌍은 정책으로 허용한 경우에만 **애플리케이션 레벨 중계**(`/gomesh/fwd`, 릴레이 최대 2개)로 연결. 출발지와 목적지가 e2e Noise로 서로 인증하므로 릴레이는 페이로드를 볼 수 없음
+- 노드 목록과 신뢰는 중앙에서 배포하는 **registry** 한 파일로 관리. registry에 없는 peer와는 연결 자체를 맺지 않음
+- 오버레이 목적지는 메시 노드의 localhost뿐. 인터넷 exit 기능은 없음
+
+지원 플랫폼은 Linux amd64/arm64 (Synology DSM 7.1, 커널 4.4 포함).
+
+## 빌드
+
+Go 1.27 이상이 필요함.
+
+```sh
+go build -o gomesh ./cmd/gomesh
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o gomesh-arm64 ./cmd/gomesh
+```
+
+## 빠른 시작
+
+### 1. identity 생성
+노드마다 키를 만들고, 출력되는 peer ID를 registry에 적음.
+
+```sh
+gomesh keygen /etc/gomesh/identity.key
+# 12D3KooW...
+```
+
+### 2. registry 작성 (모든 노드가 같은 파일을 공유)
+
+```yaml
+version: 1
+revision: 1                       # 올릴 때마다 증가. 낮거나 같은 revision의 다른 내용은 거부함
+network:
+  name: private-mesh
+  ipv6_prefix: 'fd00:1234::/64'   # 노드 오버레이 주소 대역
+  domain: mesh                    # <alias>.mesh 로 접근
+nodes:
+  lab-01:
+    peer_id: '12D3KooW...'
+    ipv6: 'fd00:1234::1'
+    tags: [lab, udpwall]
+  home-01:
+    peer_id: '12D3KooW...'
+    ipv6: 'fd00:1234::2'
+    tags: [home]
+  relay-01:
+    peer_id: '12D3KooW...'
+    ipv6: 'fd00:1234::3'
+    tags: [public]
+    endpoints:                    # 다른 노드가 dial할 수 있는 공개 주소
+      - /ip4/198.51.100.10/tcp/4001
+      - /ip4/198.51.100.10/udp/4001/quic-v1
+    relay: {enabled: true}
+
+underlay:                         # 전송 방식 제한 (예: 경계를 넘는 UDP 금지)
+  rules:
+    - name: udpwall-boundary
+      match: {local_tags: [udpwall], remote_ip_not_in: ['192.0.2.0/24']}
+      deny_transports: [quic]
+
+relay_policy:                     # fwd에 쓸 수 있는 릴레이를 class별 태그(AND)로 제한
+  classes:
+    bulk: {allowed_tags: [public]}
+    control: {allowed_tags: [public]}   # status 질의와 경로 탐색에 쓰임
+```
+
+- alias와 peer ID는 1:1. alias, peer ID, IPv6 중 하나라도 겹치면 registry를 거부함
+- source는 로컬 파일 또는 `https://` URL (`http://`는 거부). 마지막으로 검증된 registry를 캐시에 저장하고, source에 닿지 않으면 캐시로 기동함
+
+### 3. 로컬 구성 (노드마다)
+
+```yaml
+node:
+  alias: lab-01
+  private_key: /etc/gomesh/identity.key
+
+registry:
+  source: https://example.com/registry.yaml
+  cache: /var/lib/gomesh/registry.cache.yaml
+
+control:
+  socket: /run/gomesh/control.sock   # CLI ↔ 데몬 통로. 모드 0660
+  group: gomesh                      # 소켓 소유 그룹. 생략하면 gomesh
+
+cli:
+  policy:
+    allow_fwd: bulk                  # gomesh dial/rsh 세션이 direct 실패 시 fwd를 쓸지
+
+listeners:
+  - name: local-socks
+    type: socks5
+    listen: '127.0.0.1:1080'
+    policy: {allow_fwd: bulk, bandwidth: unlimited}
+  - name: shared-socks
+    type: socks5
+    listen: '0.0.0.0:1081'           # loopback이 아니면 인증 필수
+    auth: {type: userpass, credentials_file: /etc/gomesh/users}   # user:password 줄 단위, 모드 0600
+    policy: {bandwidth: 10Mbps, max_sessions: 32}                 # allow_fwd 없음 → direct만
+  - name: garage-rpc
+    type: tcp
+    listen: '127.0.0.1:3901'
+    target: {peer: home-01, port: 3901}
+  - name: mesh-dns
+    type: dns
+    listen: '127.0.0.1:1053'
+
+inbound:                             # 들어오는 세션 허용 규칙. 기본은 모두 거부
+  - name: garage
+    proto: tcp                       # ports를 쓰면 proto 필수
+    ports: ['3900-3910']
+    from_peers: [home-01]
+  - name: borg
+    services: [borg]
+    from_tags: [lab]
+
+services:
+  - name: borg
+    type: subprocess
+    command: [/usr/bin/borg, serve, --restrict-to-repository, /backup/repo]
+
+relay_service:                       # 릴레이 노드에서만 의미 있음
+  limits:
+    bandwidth: 20Mbps                # 릴레이 전체 합산, 방향별
+    per_session_bandwidth: 5Mbps
+    max_sessions: 64
+```
+
+### 4. 실행
+
+```sh
+gomesh serve /etc/gomesh/config.yaml
+```
+
+- `SIGHUP` 또는 1분 주기로 registry를 다시 읽음. 노드가 삭제되거나 peer ID가 바뀌면 그 peer가 낀 세션(중계 중인 것 포함)을 즉시 끊음
+- 태그나 ACL 변경은 새 세션부터 적용하고 기존 세션은 유지함
+
+## 사용
+
+### 목적지 주소
+- `home-01.mesh:3901` 또는 `[fd00:1234::2]:3901` → home-01의 localhost:3901
+- 목적지 쪽에서는 항상 `127.0.0.1`을 먼저, 안 되면 `::1`로 연결함
+
+### SOCKS5
+CONNECT와 UDP ASSOCIATE를 지원함. tun2socks와 함께 TUN으로도 쓸 수 있음.
+
+```sh
+curl --socks5-hostname 127.0.0.1:1080 http://home-01.mesh:8080/
+```
+
+- UDP ASSOCIATE는 목적지 peer별로 스트림을 하나씩 만들어 재사용함. 데이터그램마다 목적지 포트에 inbound ACL을 적용함
+- UDP는 신뢰성 있는 스트림 위로 보내므로 손실·순서 특성이 보존되지 않음 (재전송, head-of-line blocking 가능)
+- 인증 실패는 출발 IP별로 rate limit함 (IPv6는 /64 단위)
+
+### DNS
+`.mesh` 전용 권한 서버. 등록된 alias의 AAAA를 오버레이 주소로 응답하고, 미등록 이름은 NXDOMAIN, `.mesh` 밖의 질의는 REFUSED.
+
+```sh
+resolvectl dns tun0 127.0.0.1:1053
+resolvectl domain tun0 '~mesh'
+```
+
+### CLI 파이프 (`dial`, `rsh`)
+CLI는 libp2p를 띄우지 않고 데몬의 control socket을 경유함. stdout은 데이터 전용이고 로그와 오류는 stderr로 감.
+
+```sh
+gomesh dial home-01 borg                     # stdin/stdout을 원격 서비스에 연결
+export BORG_RSH="gomesh rsh --service borg"  # ssh 호환 형태
+export BORG_REPO="ssh://home-01/backup/repo"
+```
+
+control socket 경로는 `GOMESH_CONTROL_SOCKET` 환경 변수로 바꿀 수 있음 (기본 `/run/gomesh/control.sock`).
+
+| 종료 코드 | 의미 |
+|---|---|
+| 0 | 정상 종료 |
+| 1 | 그 밖의 오류 (사용법, control socket 응답 오류 등) |
+| 2 | 경로 실패 (`PATH_FAILED`. direct 실패, fwd 경로 없음 등) |
+| 3 | 목적지 inbound ACL 거부 (`DENIED`) |
+| 4 | 서비스 없음 또는 백엔드 연결 거부 (`NO_SUCH_SERVICE`, `CONNECT_REFUSED`) |
+| 5 | 세션 도중 reset (`RESET`) |
+
+### 상태 조회
+
+```sh
+gomesh status            # 자기 노드
+gomesh status home-01    # 지정한 노드 (일반 세션과 같은 경로로 질의)
+gomesh status --all      # 모든 노드. 결과는 질의한 alias를 키로 묶음
+```
+
+연결, reservation, 경로 종류별 세션 수(direct / fwd 1단 / fwd 2단), DCUtR 성공·실패, 릴레이 사용량, registry revision과 마지막 fetch 시각 등을 JSON으로 출력함. 노드 식별은 peer ID로 하며, alias는 registry로 찾음.
+
+## 경로 선택
+
+세션마다 수립 시점에 경로를 정하고, 세션은 그 경로에 고정됨.
+
+1. 목적지와 direct 연결이 있으면 그 연결에 스트림을 염 (QUIC 우선)
+2. 없으면 direct dial, 실패하면 릴레이를 통한 DCUtR (grace 5초)
+3. 그래도 direct가 없거나, 있던 direct 연결에서 스트림을 열 수 없으면
+   - 프론트엔드 정책에 `allow_fwd`가 없으면 실패 (SOCKS reply `0x04`, CLI exit 2)
+   - `allow_fwd: <class>`가 있으면 class를 만족하는 릴레이로 fwd. 릴레이 status를 병렬로 질의해 경로(1단 / 2단)를 고르고, 성공한 경로는 짧게 캐시함
+
+- 일반 노드는 모든 릴레이에 연결과 reservation을 상시 유지하고, 릴레이끼리는 연결만 유지함
+- 세션 수립 전체 deadline은 12초
+
+## 테스트
+
+### 단위·통합 테스트
+같은 프로세스 안에서 여러 노드를 loopback으로 띄워 검증함.
+
+```sh
+go test -race ./...
+```
+
+### 실제 호스트 e2e (`e2e/gmtest`)
+ssh로 접근 가능한 실제 호스트에 데몬을 배포하고, 로컬에서 시나리오 전체를 돌림. 호스트 정보는 git에 넣지 않는 `e2e/hosts.json`에 둠.
+
+```sh
+cp e2e/hosts.example.json e2e/hosts.json     # 실제 호스트로 수정
+go run ./e2e/gmtest run                      # -keep: 끝난 뒤에도 메시 유지
+```
+
+필요한 호스트 구성:
+
+| 항목 | 역할 |
+|---|---|
+| 로컬 (`local_ip`, `inside_cidr`) | 클라이언트. `inside_cidr` 밖으로는 QUIC을 쓰지 않음 |
+| `lab` | `inside_cidr` 안의 다른 호스트. 로컬과 DCUtR로 직접 연결됨. `nft`를 쓸 수 있어야 함 (root) |
+| `relay_a`, `relay_b` | 로컬에서 닿는 외부 릴레이. 4001 TCP/UDP 개방 |
+| `relay_far` | 로컬에서 **닿지 않는** 외부 릴레이. 4001 TCP/UDP 개방 |
+| `nat` | NAT 뒤 호스트. underlay 규칙으로 `relay_far`에만 붙게 함 |
+
+- 각 호스트의 `~/gomesh-e2e`를 지우고 새로 설치함. 테스트 백엔드는 47101–47104 포트(loopback)를 씀
+- 다루는 시나리오: 경로 종류별 세션(direct, DCUtR, fwd 1단, 릴레이 대상 bootstrap, fwd 2단), 대용량 전송, SOCKS CONNECT / UDP ASSOCIATE, TCP 포워딩, DNS, direct 전용 정책, ACL과 종료 코드, 인증 실패 폭주, accept EMFILE 복구, 끊긴 direct 연결에서 fwd로 대체, 수신 전용 UDP 세션의 idle 유지, registry revoke
+- `lab` 호스트에 일시적으로 nftables 테이블(`inet gomesh_e2e`)을 추가하고 테스트가 끝나면 지움
+- 결과는 `e2e/out/report.txt`, 각 호스트 로그는 `e2e/out/logs/`
+
+## 제약 (v1)
+- timeout 같은 튜닝 값은 설정 항목이 아니라 코드 상수
+- symmetric NAT 노드와의 hole punching은 기대하지 않음. 그런 쌍은 `allow_fwd`가 필요함
+- 오버레이가 IPv6 전용이라 IPv4 전용 앱은 TUN 경로로 쓸 수 없음
+- macOS, Windows 클라이언트는 아직 없음

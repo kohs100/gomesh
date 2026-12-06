@@ -1,0 +1,211 @@
+package mesh
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"slices"
+	"strconv"
+	"strings"
+
+	"gomesh/internal/registry"
+
+	"gopkg.in/yaml.v3"
+)
+
+type Config struct {
+	Node struct {
+		Alias      string
+		PrivateKey string `yaml:"private_key"`
+	}
+	Registry struct{ Source, Cache string }
+	Control  struct {
+		Socket string
+		Group  string // owning group of the socket; default gomesh
+	}
+	Listeners []Listener
+	Inbound   []Rule
+	Services  []Service
+	CLI       struct {
+		Policy struct {
+			AllowFwd string `yaml:"allow_fwd"`
+		}
+	}
+	RelayService struct {
+		Limits RelayLimits
+	} `yaml:"relay_service"`
+}
+
+type RelayLimits struct {
+	Bandwidth           string `json:"bandwidth"`
+	PerSessionBandwidth string `yaml:"per_session_bandwidth" json:"per_session_bandwidth"`
+	MaxSessions         int    `yaml:"max_sessions" json:"max_sessions"`
+}
+
+func bandwidth(value string) (float64, error) {
+	if value == "" || value == "unlimited" {
+		return 0, nil
+	}
+	for _, unit := range []struct {
+		suffix     string
+		multiplier float64
+	}{
+		{"Gbps", 1e9}, {"Mbps", 1e6}, {"Kbps", 1e3}, {"bps", 1},
+	} {
+		if number, ok := strings.CutSuffix(value, unit.suffix); ok {
+			n, err := strconv.ParseFloat(number, 64)
+			if err == nil && n >= 8/unit.multiplier && n <= 1e12/unit.multiplier {
+				return n * unit.multiplier / 8, nil
+			}
+			break
+		}
+	}
+	return 0, fmt.Errorf("invalid bandwidth %q", value)
+}
+
+type Service struct {
+	Name, Type string
+	Command    []string
+}
+
+type Rule struct {
+	Name      string
+	Proto     protocols
+	Ports     []string
+	Services  []string
+	FromPeers []string `yaml:"from_peers"`
+	FromTags  []string `yaml:"from_tags"`
+	ranges    [][2]uint16
+}
+
+type protocols []string
+
+func (p *protocols) UnmarshalYAML(n *yaml.Node) error {
+	if n.Kind == yaml.ScalarNode {
+		var value string
+		if err := n.Decode(&value); err != nil {
+			return err
+		}
+		*p = []string{value}
+		return nil
+	}
+	var values []string
+	if err := n.Decode(&values); err != nil {
+		return err
+	}
+	*p = values
+	return nil
+}
+
+func LoadConfig(path string) (Config, error) {
+	var config Config
+	f, err := os.Open(path)
+	if err != nil {
+		return config, err
+	}
+	defer f.Close()
+	d := yaml.NewDecoder(f)
+	d.KnownFields(true)
+	if err := d.Decode(&config); err != nil {
+		return config, err
+	}
+	var extra any
+	if err := d.Decode(&extra); !errors.Is(err, io.EOF) {
+		return config, errors.New("expected one local YAML document")
+	}
+	return config, config.validate()
+}
+
+func (c *Config) validate() error {
+	if c.Node.Alias == "" || c.Node.PrivateKey == "" || c.Control.Socket == "" {
+		return errors.New("node.alias, node.private_key and control.socket are required")
+	}
+	limits := c.RelayService.Limits
+	if limits.MaxSessions < 0 {
+		return errors.New("relay max_sessions must be nonnegative")
+	}
+	if _, err := bandwidth(limits.Bandwidth); err != nil {
+		return err
+	}
+	if _, err := bandwidth(limits.PerSessionBandwidth); err != nil {
+		return err
+	}
+	if err := validateListeners(c.Listeners); err != nil {
+		return err
+	}
+	services := make(map[string]bool)
+	for _, s := range c.Services {
+		if s.Name == "" || s.Name == "status" || services[s.Name] || s.Type != "subprocess" || len(s.Command) == 0 || s.Command[0] == "" {
+			return fmt.Errorf("invalid or duplicate service %q", s.Name)
+		}
+		services[s.Name] = true
+	}
+	for i := range c.Inbound {
+		r := &c.Inbound[i]
+		r.ranges = nil
+		for _, proto := range r.Proto {
+			if proto != "tcp" && proto != "udp" {
+				return fmt.Errorf("invalid protocol in rule %q", r.Name)
+			}
+		}
+		if len(r.Ports) > 0 && len(r.Proto) == 0 {
+			return fmt.Errorf("rule %q lists ports but no proto", r.Name)
+		}
+		for _, port := range r.Ports {
+			first, last, rangePort := strings.Cut(port, "-")
+			if !rangePort {
+				last = first
+			}
+			low, lowErr := strconv.ParseUint(first, 10, 16)
+			high, highErr := strconv.ParseUint(last, 10, 16)
+			if lowErr != nil || highErr != nil || low > high {
+				return fmt.Errorf("invalid port %q in rule %q", port, r.Name)
+			}
+			r.ranges = append(r.ranges, [2]uint16{uint16(low), uint16(high)})
+		}
+	}
+	return nil
+}
+
+func (c Config) allows(alias string, node registry.Node, req request) bool {
+	for _, r := range c.Inbound {
+		if len(r.FromPeers) == 0 && len(r.FromTags) == 0 {
+			continue
+		}
+		if len(r.FromPeers) > 0 && !slices.Contains(r.FromPeers, alias) {
+			continue
+		}
+		if len(r.FromTags) > 0 && !slices.ContainsFunc(r.FromTags, func(tag string) bool { return slices.Contains(node.Tags, tag) }) {
+			continue
+		}
+		if req.Service != "" && slices.Contains(r.Services, req.Service) {
+			return true
+		}
+		proto := "tcp"
+		if req.UDP {
+			proto = "udp"
+		}
+		if req.Port != 0 && slices.Contains(r.Proto, proto) &&
+			slices.ContainsFunc(r.ranges, func(p [2]uint16) bool { return p[0] <= req.Port && req.Port <= p[1] }) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c Config) allowsSession(alias string, node registry.Node, req request) bool {
+	if req.UDP {
+		// Each UDP datagram is authorized independently against the admitted policy.
+		return true
+	}
+	if req.Service == "status" {
+		for _, r := range c.Inbound {
+			if slices.Contains(r.Services, "status") {
+				return c.allows(alias, node, req)
+			}
+		}
+		return true
+	}
+	return c.allows(alias, node, req)
+}

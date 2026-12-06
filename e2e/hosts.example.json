@@ -1,0 +1,9 @@
+{
+  "local_ip": "192.0.2.10",
+  "inside_cidr": "192.0.2.0/24",
+  "lab":       {"ssh": "lab-host",  "ip": "192.0.2.20",   "arch": "amd64"},
+  "relay_a":   {"ssh": "relay-a",   "ip": "198.51.100.1", "arch": "arm64"},
+  "relay_b":   {"ssh": "relay-b",   "ip": "198.51.100.2", "arch": "amd64"},
+  "relay_far": {"ssh": "relay-far", "ip": "203.0.113.1",  "arch": "amd64"},
+  "nat":       {"ssh": "nat-host",  "arch": "amd64"}
+}
