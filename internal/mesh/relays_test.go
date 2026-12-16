@@ -29,7 +29,6 @@ func TestMaintainedRelayAndReservation(t *testing.T) {
 	ids := make(map[string]peer.ID)
 	for _, name := range []string{"relay", "caller", "target"} {
 		var c Config
-		c.Node.Alias = name
 		c.Node.PrivateKey = filepath.Join(dir, name+".key")
 		id, err := identity.Generate(c.Node.PrivateKey)
 		if err != nil {

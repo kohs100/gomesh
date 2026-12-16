@@ -25,7 +25,7 @@ func startSolo(t *testing.T, ctx context.Context, listeners []Listener) *Node {
 	}
 	t.Cleanup(func() { os.RemoveAll(socketDir) })
 	var c Config
-	c.Node.Alias, c.Node.PrivateKey = "a", filepath.Join(dir, "a.key")
+	c.Node.PrivateKey = filepath.Join(dir, "a.key")
 	id, err := identity.Generate(c.Node.PrivateKey)
 	if err != nil {
 		t.Fatal(err)

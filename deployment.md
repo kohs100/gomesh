@@ -83,7 +83,7 @@
 - 로그는 user journal (`journalctl --user -u gomesh`).
 - 로컬 구성 예시 (`~/.config/gomesh/config.yaml`, 경로 부분만)
   ```yaml
-  node: {alias: lab-01, private_key: ~/.config/gomesh/identity.key}
+  node: {private_key: ~/.config/gomesh/identity.key}   # alias는 registry에서 peer ID로 찾음
   registry:
     source: https://example.com/registry.yaml
     cache: ~/.config/gomesh/registry.cache.yaml

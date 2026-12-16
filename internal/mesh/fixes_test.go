@@ -59,7 +59,7 @@ func TestSocksAuthGroupsIPv6By64(t *testing.T) {
 
 func TestRuleWithPortsRequiresProto(t *testing.T) {
 	c := Config{Inbound: []Rule{{Name: "web", Ports: []string{"8080"}, FromPeers: []string{"x"}}}}
-	c.Node.Alias, c.Node.PrivateKey, c.Control.Socket = "a", "k", "s"
+	c.Node.PrivateKey, c.Control.Socket = "k", "s"
 	if err := c.validate(); err == nil {
 		t.Fatal("rule with ports but no proto was accepted")
 	}
@@ -102,7 +102,7 @@ func TestUDPBackendSwitchesToIPv6Loopback(t *testing.T) {
 
 func TestMaxRelayHopsDefaultAndRange(t *testing.T) {
 	c := Config{}
-	c.Node.Alias, c.Node.PrivateKey, c.Control.Socket = "a", "a.key", "a.sock"
+	c.Node.PrivateKey, c.Control.Socket = "a.key", "a.sock"
 	if err := c.validate(); err != nil || c.Forwarding.MaxRelayHops != defaultMaxRelayHops {
 		t.Fatalf("default: %d, %v", c.Forwarding.MaxRelayHops, err)
 	}

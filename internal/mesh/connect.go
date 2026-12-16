@@ -35,7 +35,7 @@ func hasProtocol(addr ma.Multiaddr, code int) bool {
 }
 
 func (n *Node) bestDirect(id peer.ID) network.Conn {
-	gate := underlay.Gater{Store: n.registry, Alias: n.config.Node.Alias}
+	gate := underlay.Gater{Store: n.registry, Self: n.host.ID()}
 	var chosen network.Conn
 	for _, c := range n.host.Network().ConnsToPeer(id) {
 		if c.IsClosed() || !isDirect(c) || !gate.InterceptAddrDial(id, c.RemoteMultiaddr()) {

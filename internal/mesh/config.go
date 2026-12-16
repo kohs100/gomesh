@@ -16,8 +16,9 @@ import (
 )
 
 type Config struct {
+	// Node is this node's identity. Its alias and overlay address come from
+	// the registry entry with this key's peer ID.
 	Node struct {
-		Alias      string
 		PrivateKey string `yaml:"private_key"`
 	}
 	Registry struct{ Source, Cache string }
@@ -136,6 +137,9 @@ func LoadConfig(path string) (Config, error) {
 	d := yaml.NewDecoder(f)
 	d.KnownFields(true)
 	if err := d.Decode(&config); err != nil {
+		if strings.Contains(err.Error(), "field alias not found") {
+			return config, fmt.Errorf("%s: node.alias is no longer used (the alias comes from the registry entry with this key's peer ID); remove it", path)
+		}
 		return config, err
 	}
 	var extra any
@@ -187,8 +191,8 @@ func homePath(path string) (string, error) {
 func (c *Config) validate() error {
 	// control.socket is checked by ServeControl: a config used only with
 	// dial/rsh --nodaemon needs none.
-	if c.Node.Alias == "" || c.Node.PrivateKey == "" {
-		return errors.New("node.alias and node.private_key are required")
+	if c.Node.PrivateKey == "" {
+		return errors.New("node.private_key is required")
 	}
 	switch hops := &c.Forwarding.MaxRelayHops; {
 	case *hops == 0:
@@ -249,7 +253,7 @@ func (c *Config) validate() error {
 // a session to this node itself from a frontend whose clients are on this
 // host (see frontend.local).
 func (c Config) allows(alias string, node registry.Node, req request, local bool) bool {
-	if local && alias == c.Node.Alias && req.Port != 0 && req.Service == "" {
+	if local && req.Port != 0 && req.Service == "" {
 		// A local client reaches this node's ports over localhost anyway.
 		// Services still need a rule: they run commands as the daemon's user.
 		return true

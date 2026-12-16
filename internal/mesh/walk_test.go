@@ -136,7 +136,7 @@ func TestThreeRelayForwardAndPunch(t *testing.T) {
 	source := filepath.Join(dir, "registry.yaml")
 	for _, name := range names {
 		var c Config
-		c.Node.Alias, c.Node.PrivateKey = name, filepath.Join(dir, name+".key")
+		c.Node.PrivateKey = filepath.Join(dir, name+".key")
 		id, err := identity.Generate(c.Node.PrivateKey)
 		if err != nil {
 			t.Fatal(err)

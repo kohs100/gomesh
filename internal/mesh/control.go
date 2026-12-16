@@ -298,7 +298,7 @@ func (n *Node) statusControl(ctx context.Context, conn *net.UnixConn, req contro
 			// Key by the alias we asked, never by what the node says about itself.
 			key := alias
 			if key == "" {
-				key = n.config.Node.Alias
+				key, _ = n.registry.Self()
 			}
 			result.Nodes[key] = value
 		}

@@ -49,7 +49,7 @@ nodes:
 	}
 	makeConfig := func(name, key string) Config {
 		var c Config
-		c.Node.Alias, c.Node.PrivateKey = name, key
+		c.Node.PrivateKey = key
 		c.Registry.Source, c.Registry.Cache = source, filepath.Join(dir, name+".cache")
 		c.Control.Socket = filepath.Join(socketDir, name+".sock")
 		return c

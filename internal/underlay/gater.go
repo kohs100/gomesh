@@ -15,7 +15,7 @@ import (
 
 type Gater struct {
 	Store *registry.Store
-	Alias string
+	Self  peer.ID // this node: underlay rules match its tags
 }
 
 var _ connmgr.ConnectionGater = Gater{}
@@ -70,11 +70,12 @@ func (g Gater) allowAddr(r *registry.Registry, addr ma.Multiaddr) bool {
 			return false
 		}
 	}
+	self, _ := r.Alias(g.Self)
 	if _, err := addr.ValueForProtocol(ma.P_QUIC_V1); err == nil {
-		return r.AllowsTransport(g.Alias, remote, "quic")
+		return r.AllowsTransport(self, remote, "quic")
 	}
 	if _, err := addr.ValueForProtocol(ma.P_TCP); err == nil {
-		return r.AllowsTransport(g.Alias, remote, "tcp")
+		return r.AllowsTransport(self, remote, "tcp")
 	}
 	return false
 }

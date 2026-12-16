@@ -34,17 +34,19 @@ type FetchStatus struct {
 }
 
 type Store struct {
-	source, cache, alias string
-	self                 peer.ID
-	client               *http.Client
-	current              atomic.Pointer[Registry]
-	refreshMu            sync.Mutex
-	mu                   sync.Mutex
-	status               FetchStatus
-	sessions             map[*Session]struct{}
+	source, cache string
+	self          peer.ID
+	client        *http.Client
+	current       atomic.Pointer[Registry]
+	refreshMu     sync.Mutex
+	mu            sync.Mutex
+	status        FetchStatus
+	sessions      map[*Session]struct{}
 }
 
-func Open(ctx context.Context, source, cache, alias string, self peer.ID) (*Store, error) {
+// Open loads the registry for the node whose peer ID is self. The node
+// finds its own entry by peer ID; its local config names no alias.
+func Open(ctx context.Context, source, cache string, self peer.ID) (*Store, error) {
 	if source == "" || cache == "" {
 		return nil, errors.New("registry source and cache are required")
 	}
@@ -59,7 +61,7 @@ func Open(ctx context.Context, source, cache, alias string, self peer.ID) (*Stor
 		}
 	}
 	s := &Store{
-		source: source, cache: cache, alias: alias, self: self,
+		source: source, cache: cache, self: self,
 		sessions: make(map[*Session]struct{}),
 		client: &http.Client{
 			Timeout: 10 * time.Second,
@@ -139,14 +141,27 @@ func readBounded(r io.Reader) ([]byte, error) {
 }
 
 func (s *Store) checkLocal(next, previous *Registry) error {
-	node, ok := next.doc.Nodes[s.alias]
-	if !ok || node.PeerID != s.self.String() {
-		return errors.New("registry local alias does not match the node identity")
+	alias, ok := next.Alias(s.self)
+	if !ok {
+		return fmt.Errorf("this node's peer ID %s is not in the registry", s.self)
 	}
-	if previous != nil && previous.doc.Nodes[s.alias].IPv6 != node.IPv6 {
-		return errors.New("local overlay address changed; restart required")
+	if previous != nil {
+		before, _ := previous.Alias(s.self)
+		if previous.doc.Nodes[before].IPv6 != next.doc.Nodes[alias].IPv6 {
+			return errors.New("local overlay address changed; restart required")
+		}
 	}
 	return nil
+}
+
+// Self returns this node's alias and entry in the current registry. The
+// alias may change between registry revisions (a rename); the entry is
+// always found, since a registry without this node is never accepted.
+func (s *Store) Self() (string, Node) {
+	r := s.Snapshot()
+	alias, _ := r.Alias(s.self)
+	node, _ := r.Node(alias)
+	return alias, node
 }
 
 // Refresh serializes fetches and persists an accepted revision before publishing it.

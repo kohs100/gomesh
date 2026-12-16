@@ -122,7 +122,7 @@ func (n *Node) tcpRelay(r *registry.Registry, ids []peer.ID, selfRelay bool, sta
 	if selfRelay {
 		return ""
 	}
-	gate := underlay.Gater{Store: n.registry, Alias: n.config.Node.Alias}
+	gate := underlay.Gater{Store: n.registry, Self: n.host.ID()}
 	var candidates []peer.ID
 	for _, id := range ids {
 		if id == n.host.ID() {

@@ -43,7 +43,7 @@ nodes:
 	}
 	ctx := context.Background()
 	write(1, true)
-	store, err := Open(ctx, source, cache, "local", local)
+	store, err := Open(ctx, source, cache, local)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -86,11 +86,57 @@ nodes:
 	}
 
 	write(1, true)
-	restarted, err := Open(ctx, source, cache, "local", local)
+	restarted, err := Open(ctx, source, cache, local)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if restarted.Snapshot().Revision() != 2 || !restarted.Status().StartedFromCache {
 		t.Fatal("restart accepted rollback instead of using cached revision")
+	}
+}
+
+// A node finds itself by peer ID: a rename in the registry is followed, an
+// address change is refused until restart, and a registry without this
+// peer ID is not accepted.
+func TestSelfByPeerID(t *testing.T) {
+	dir := t.TempDir()
+	local, err := identity.Generate(filepath.Join(dir, "local.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := identity.Generate(filepath.Join(dir, "other.key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, cache := filepath.Join(dir, "registry.yaml"), filepath.Join(dir, "cache.yaml")
+	write := func(revision int, alias, ipv6 string) {
+		t.Helper()
+		data := fmt.Sprintf("version: 1\nrevision: %d\nnetwork: {name: test, ipv6_prefix: 'fd00::/64', domain: mesh}\nnodes:\n  %s: {peer_id: %s, ipv6: '%s'}\n", revision, alias, local, ipv6)
+		if err := os.WriteFile(source, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx := context.Background()
+	write(1, "before", "fd00::10")
+	store, err := Open(ctx, source, cache, local)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if alias, node := store.Self(); alias != "before" || node.IPv6.String() != "fd00::10" {
+		t.Fatalf("Self() = %q %+v", alias, node)
+	}
+	write(2, "after", "fd00::10")
+	if err := store.Refresh(ctx, nil); err != nil {
+		t.Fatal(err)
+	}
+	if alias, _ := store.Self(); alias != "after" {
+		t.Fatalf("rename not followed: %q", alias)
+	}
+	write(3, "after", "fd00::11")
+	if err := store.Refresh(ctx, nil); err == nil || !strings.Contains(err.Error(), "restart") {
+		t.Fatalf("address change: %v", err)
+	}
+	if _, err := Open(ctx, source, filepath.Join(dir, "other.cache"), other); err == nil || !strings.Contains(err.Error(), "not in the registry") {
+		t.Fatalf("unregistered peer ID: %v", err)
 	}
 }

@@ -99,11 +99,11 @@ func start(ctx context.Context, config Config, outbound bool) (n *Node, err erro
 	if err != nil {
 		return nil, err
 	}
-	store, err := registry.Open(ctx, config.Registry.Source, config.Registry.Cache, config.Node.Alias, id)
+	store, err := registry.Open(ctx, config.Registry.Source, config.Registry.Cache, id)
 	if err != nil {
 		return nil, err
 	}
-	self, _ := store.Snapshot().Node(config.Node.Alias)
+	_, self := store.Self()
 	transport, err := noise.New(noise.ID, key, nil)
 	if err != nil {
 		return nil, err
@@ -114,7 +114,7 @@ func start(ctx context.Context, config Config, outbound bool) (n *Node, err erro
 		return nil, err
 	}
 	h, err := libp2p.New(
-		libp2p.Identity(key), libp2p.ConnectionGater(underlay.Gater{Store: store, Alias: config.Node.Alias}),
+		libp2p.Identity(key), libp2p.ConnectionGater(underlay.Gater{Store: store, Self: id}),
 		libp2p.Transport(tcp.NewTCPTransport), libp2p.Transport(libp2pquic.NewTransport),
 		libp2p.ConnectionManager(cm), libp2p.EnableRelay(),
 		libp2p.EnableHolePunching(holepunch.DirectDialTimeout(directDialTimeout)),

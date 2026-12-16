@@ -214,7 +214,7 @@ func ipv4Except(ips ...string) []string {
 
 func (s *suite) config(n *node) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, `node: {alias: %s, private_key: %s.key}
+	fmt.Fprintf(&b, `node: {private_key: %s.key}
 registry: {source: registry.yaml, cache: %s.cache.yaml}
 control: {socket: %s.sock, group: %s}
 cli: {policy: {allow_fwd: bulk}}
@@ -226,7 +226,7 @@ services:
   - {name: echo, type: subprocess, command: [cat]}
   - {name: secret, type: subprocess, command: [cat]}
   - {name: internet, type: exit}
-`, n.alias, n.alias, n.alias, n.alias, n.group, portTCPEcho, portUDPEcho, portUDP6)
+`, n.alias, n.alias, n.alias, n.group, portTCPEcho, portUDPEcho, portUDP6)
 	switch n.alias {
 	case "local":
 		fmt.Fprintf(&b, `listeners:

@@ -3,6 +3,7 @@ package mesh
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -10,7 +11,7 @@ func TestConfigExpandsHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	path := filepath.Join(t.TempDir(), "config.yaml")
-	config := `node: {alias: a, private_key: ~/.config/gomesh/identity.key}
+	config := `node: {private_key: ~/.config/gomesh/identity.key}
 registry: {source: ~/registry.yaml, cache: ~/.cache/gomesh/registry.cache.yaml}
 control: {socket: /run/gomesh.sock}
 listeners:
@@ -34,7 +35,7 @@ listeners:
 			t.Errorf("got %q, want %q", got, want)
 		}
 	}
-	if err := os.WriteFile(path, []byte("node: {alias: a, private_key: ~other/key}\nregistry: {source: https://example.com/r.yaml, cache: c}\n"), 0600); err != nil {
+	if err := os.WriteFile(path, []byte("node: {private_key: ~other/key}\nregistry: {source: https://example.com/r.yaml, cache: c}\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadConfig(path); err == nil {
@@ -45,11 +46,23 @@ listeners:
 func TestLoadConfigPathFromHome(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
-	config := "node: {alias: a, private_key: k}\nregistry: {source: https://example.com/r.yaml, cache: c}\n"
+	config := "node: {private_key: k}\nregistry: {source: https://example.com/r.yaml, cache: c}\n"
 	if err := os.WriteFile(filepath.Join(home, "config.yaml"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := LoadConfig("~/config.yaml"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// node.alias is gone: the alias comes from the registry entry for the
+// key's peer ID. A config that still sets it is rejected, not ignored.
+func TestConfigRejectsAlias(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(path, []byte("node: {alias: a, private_key: k}\nregistry: {source: https://example.com/r.yaml, cache: c}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadConfig(path); err == nil || !strings.Contains(err.Error(), "node.alias is no longer used") {
+		t.Fatalf("node.alias: %v", err)
 	}
 }

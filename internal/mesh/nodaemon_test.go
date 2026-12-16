@@ -41,7 +41,7 @@ func TestDialNoDaemon(t *testing.T) {
 	}
 	makeConfig := func(name, key string) Config {
 		var c Config
-		c.Node.Alias, c.Node.PrivateKey = name, key
+		c.Node.PrivateKey = key
 		c.Registry.Source, c.Registry.Cache = source, filepath.Join(dir, name+".cache")
 		return c
 	}
@@ -112,7 +112,7 @@ func TestDialNoDaemonThroughRelay(t *testing.T) {
 	ids := make(map[string]string)
 	for _, name := range []string{"relay", "caller", "target"} {
 		var c Config
-		c.Node.Alias, c.Node.PrivateKey = name, filepath.Join(dir, name+".key")
+		c.Node.PrivateKey = filepath.Join(dir, name+".key")
 		id, err := identity.Generate(c.Node.PrivateKey)
 		if err != nil {
 			t.Fatal(err)

@@ -126,7 +126,7 @@ relay_policy:
   - **admission 경쟁 방지**: 세션 등록(색인 추가)과 스냅샷 교체 + revoke 처리를 같은 락 아래에서 수행. 등록 시점에 **최신 스냅샷**으로 membership을 다시 확인하므로, 낡은 스냅샷으로 경로를 고른 세션도 revoke된 peer와는 등록되지 않음
   - 보장 범위: 새 registry를 받은 각 노드에서의 즉시 revoke. 네트워크 분할 중 전 노드의 동시 revoke는 보장하지 않음
 - 릴레이 집합 변경 → reservation / 연결 매니저에 통지
-- 자기 항목(peer_id, ipv6) 변경 → 리로드 거부, 재시작 필요 로그
+- 자기 항목은 키의 peer ID로 찾음. 그 peer ID가 빠진 revision, 자기 ipv6가 바뀐 revision → 리로드 거부, 재시작 필요 로그. 자기 alias 변경은 그대로 따라감
 
 ### 1.4 로컬 구성
 다른 노드가 알 필요 없는 정보: 프론트엔드, inbound 접근 제어, 서비스, (릴레이라면) 릴레이 제한.
@@ -134,8 +134,7 @@ relay_policy:
 ```yaml
 # 경로(이 파일 경로 포함)의 ~/는 gomesh를 실행하는 유저의 홈($HOME)으로 풂. ~user는 미지원. registry source가 URL이면 그대로
 node:
-  alias: lab-01
-  private_key: ~/.config/gomesh/identity.key
+  private_key: ~/.config/gomesh/identity.key   # 자기 alias·오버레이 주소는 registry에서 이 키의 peer ID로 찾음 (로컬에 alias 없음)
 
 registry:
   source: https://example.com/registry.yaml

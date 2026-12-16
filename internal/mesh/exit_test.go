@@ -22,7 +22,6 @@ import (
 // or the node's own alias does not.
 func TestExitRequiresServiceRule(t *testing.T) {
 	c := Config{Inbound: []Rule{{Proto: protocols{"tcp"}, Ports: []string{"80"}, FromPeers: []string{"a"}}}}
-	c.Node.Alias = "self"
 	c.Services = []Service{{Name: "internet", Type: "exit"}}
 	c.Node.PrivateKey, c.Control.Socket = "k", "s"
 	if err := c.validate(); err != nil {
@@ -105,7 +104,7 @@ func TestSocksRemoteThroughExit(t *testing.T) {
 	}
 	makeConfig := func(name, key string) Config {
 		var c Config
-		c.Node.Alias, c.Node.PrivateKey = name, key
+		c.Node.PrivateKey = key
 		c.Registry.Source, c.Registry.Cache = source, filepath.Join(dir, name+".cache")
 		c.Control.Socket = filepath.Join(socketDir, name+".sock")
 		return c
