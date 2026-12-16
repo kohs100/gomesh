@@ -243,7 +243,7 @@ export BORG_RSH="gomesh rsh --service borg"  # ssh 호환 형태
 export BORG_REPO="ssh://home-01/backup/repo"
 ```
 
-control socket 경로는 `GOMESH_CONTROL_SOCKET` 환경 변수로 바꿀 수 있음 (기본 `/var/lib/gomesh/control.sock`).
+control socket 경로는 `GOMESH_CONTROL_SOCKET` 환경 변수로 바꿀 수 있음 (기본 `/var/lib/gomesh/control.sock`). 프로토콜은 [docs/control.md](docs/control.md).
 
 데몬 없이 쓰려면 `--nodaemon <config.yaml>`. 경로의 `~/`는 gomesh가 직접 풀기 때문에 셸을 거치지 않는 `BORG_RSH` 안에서도 됨: CLI 프로세스 안에서 노드를 띄워 세션 하나만 열고 끝냄 (DSM처럼 데몬을 두기 어려운 호스트의 borg용).
 
@@ -274,6 +274,11 @@ gomesh metrics [<alias>|--all]   # 같은 방식으로 metrics 조회
 ```
 
 둘 다 JSON으로 출력함. 노드 식별은 peer ID로 하며, alias는 registry로 찾음.
+
+```sh
+gomesh registry          # 데몬이 쓰고 있는 registry (봉인된 source도 평문으로). fetch 상태는 앞의 # 주석
+gomesh registry --json   # 같은 내용을 JSON으로 (revision, source, 마지막 성공·시도 시각, 실패 이유, 원문)
+```
 
 - `status`: 경로 탐색에 쓰이는 정보만 담음. 빌드 버전, 연결(상대, direct/circuit, 전송 방식), reservation, 릴레이 한도와 사용량, 홉 수별 열린 세션 수, registry revision과 마지막 fetch 시각. registry 멤버 전체가 기본으로 조회할 수 있음
 - `metrics`: 대시보드용. 서비스별 상태, 이 노드를 거쳐 가는 세션 목록(누가 누구와), 경로 종류별 세션 수, DCUtR와 fwd 경유 펀칭의 성공·실패, 데몬의 CPU·메모리, 그리고 호스트 정보(아래). **inbound 규칙에 `services: [metrics]`가 있어야** 다른 노드가 조회할 수 있음. 자기 노드는 control socket으로 항상 조회됨

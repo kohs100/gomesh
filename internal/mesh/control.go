@@ -13,17 +13,21 @@ import (
 	"os/user"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 )
 
 type controlRequest struct {
-	Status  bool   `json:"status,omitempty"`
-	Metrics bool   `json:"metrics,omitempty"` // with Status: the metrics service instead
-	All     bool   `json:"all,omitempty"`
-	Alias   string `json:"alias"`
-	Service string `json:"service"`
+	Status  bool `json:"status,omitempty"`
+	Metrics bool `json:"metrics,omitempty"` // with Status: the metrics service instead
+	// Registry asks for the registry this daemon is using (plaintext,
+	// also when the source is sealed) and how its fetches went.
+	Registry bool   `json:"registry,omitempty"`
+	All      bool   `json:"all,omitempty"`
+	Alias    string `json:"alias"`
+	Service  string `json:"service"`
 }
 
 func (n *Node) ServeControl(ctx context.Context) error {
@@ -157,6 +161,10 @@ func (n *Node) handleControl(ctx context.Context, conn *net.UnixConn) {
 	conn.SetDeadline(time.Now().Add(setupTimeout + time.Second))
 	var req controlRequest
 	if err := readHeader(conn, &req); err != nil {
+		return
+	}
+	if req.Registry {
+		json.NewEncoder(conn).Encode(n.registryReport())
 		return
 	}
 	if req.Status {
@@ -315,6 +323,71 @@ func reportControl[T any](ctx context.Context, n *Node, conn *net.UnixConn, req 
 	if json.NewEncoder(conn).Encode(result) != nil {
 		return
 	}
+}
+
+// registryReport answers a control socket registry request.
+type registryReport struct {
+	Self        string    `json:"self"`
+	Revision    uint64    `json:"revision"`
+	Source      string    `json:"source"`
+	FromCache   bool      `json:"started_from_cache"`
+	LastSuccess time.Time `json:"last_success"`
+	LastAttempt time.Time `json:"last_attempt"`
+	LastError   string    `json:"last_error,omitempty"`
+	Document    string    `json:"document"` // the accepted registry, plaintext YAML
+}
+
+func (n *Node) registryReport() registryReport {
+	r := n.registry.Snapshot()
+	fetch := n.registry.Status()
+	self, _ := n.registry.Self()
+	return registryReport{
+		Self: self, Revision: r.Revision(), Source: n.registry.Source(), FromCache: fetch.StartedFromCache,
+		LastSuccess: fetch.LastSuccess, LastAttempt: fetch.LastAttempt, LastError: fetch.LastError,
+		Document: string(r.Content()),
+	}
+}
+
+// ReadRegistry prints the registry the daemon is using: as YAML with the
+// fetch state in leading comments, or with asJSON the whole report.
+func ReadRegistry(ctx context.Context, socket string, asJSON bool, out io.Writer) error {
+	dialer := net.Dialer{Timeout: setupTimeout}
+	conn, err := dialer.DialContext(ctx, "unix", socket)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	stop := context.AfterFunc(ctx, func() { conn.Close() })
+	defer stop()
+	conn.SetDeadline(time.Now().Add(setupTimeout))
+	if err := writeHeader(conn, controlRequest{Registry: true}); err != nil {
+		return err
+	}
+	var report registryReport
+	if err := json.NewDecoder(io.LimitReader(conn, 32<<20)).Decode(&report); err != nil {
+		return err
+	}
+	if asJSON {
+		encoder := json.NewEncoder(out)
+		encoder.SetIndent("", "  ")
+		return encoder.Encode(report)
+	}
+	stamp := func(t time.Time) string {
+		if t.IsZero() {
+			return "never"
+		}
+		return t.Local().Format(time.RFC3339)
+	}
+	fmt.Fprintf(out, "# registry revision %d, as used by %s\n# source: %s\n# last success: %s", report.Revision, report.Self, report.Source, stamp(report.LastSuccess))
+	if report.FromCache {
+		fmt.Fprint(out, " (started from cache)")
+	}
+	fmt.Fprintf(out, "\n# last attempt: %s", stamp(report.LastAttempt))
+	if report.LastError != "" {
+		fmt.Fprintf(out, ", failed: %s", strings.ReplaceAll(report.LastError, "\n", " "))
+	}
+	fmt.Fprintf(out, "\n%s", report.Document)
+	return nil
 }
 
 // ReadStatus prints the status (or with metrics, the metrics) of alias,

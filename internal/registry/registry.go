@@ -162,6 +162,9 @@ func Parse(data []byte) (*Registry, error) {
 	return &Registry{doc: doc, aliases: aliases, content: bytes.Clone(data)}, nil
 }
 
+// Content is the plaintext document this registry was parsed from.
+func (r *Registry) Content() []byte { return bytes.Clone(r.content) }
+
 func validateTransports(transports []string) error {
 	for _, transport := range transports {
 		if transport != "tcp" && transport != "quic" {

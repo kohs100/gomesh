@@ -66,6 +66,9 @@ nodes:
 	if err := store.Refresh(ctx, nil); err == nil || !strings.Contains(err.Error(), "conflict") {
 		t.Fatalf("expected conflict, got %v", err)
 	}
+	if st := store.Status(); !strings.Contains(st.LastError, "conflict") || st.LastAttempt.Before(st.LastSuccess) {
+		t.Fatalf("failed fetch not recorded: %+v", st)
+	}
 
 	write(2, false)
 	err = store.Refresh(ctx, func(id peer.ID) error {
@@ -80,6 +83,9 @@ nodes:
 	}
 	if strings.Join(events, ",") != "peer,session" {
 		t.Fatalf("unexpected revoke order: %v", events)
+	}
+	if st := store.Status(); st.LastError != "" || !strings.Contains(string(store.Snapshot().Content()), "revision: 2") {
+		t.Fatalf("accepted revision: %+v", st)
 	}
 	if _, err := store.Admit(session, nil); err == nil {
 		t.Fatal("admitted revoked relay on stale path")

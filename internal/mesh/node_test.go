@@ -208,6 +208,14 @@ nodes:
 	if m := metrics.Nodes["b"]; m.Services["echo"].State == "" || (runtime.GOOS == "linux" && (m.Host == nil || m.Host.Memory.Total == 0)) {
 		t.Fatalf("unexpected metrics: %s", stdout.String())
 	}
+	stdout.Reset()
+	if err := ReadRegistry(ctx, aConfig.Control.Socket, false, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	if text := stdout.String(); !strings.HasPrefix(text, "# registry revision 1, as used by a\n") ||
+		!strings.Contains(text, "\nrevision: 1\n") || strings.Contains(text, "failed:") {
+		t.Fatalf("unexpected registry: %s", text)
+	}
 
 	frontendCtx, stopListeners := context.WithCancel(ctx)
 	frontends := make(chan error, 1)

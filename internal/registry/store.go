@@ -32,6 +32,8 @@ type Session struct {
 type FetchStatus struct {
 	StartedFromCache bool
 	LastSuccess      time.Time
+	LastAttempt      time.Time
+	LastError        string // of the last attempt; empty when it succeeded
 }
 
 type Store struct {
@@ -111,6 +113,9 @@ func Open(ctx context.Context, source, cache string, self peer.ID, options ...Op
 
 func (s *Store) Snapshot() *Registry { return s.current.Load() }
 
+// Source is where the registry is fetched from (a file or https URL).
+func (s *Store) Source() string { return s.source }
+
 func (s *Store) Status() FetchStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -183,9 +188,20 @@ func (s *Store) Refresh(ctx context.Context, closePeer func(peer.ID) error) erro
 	return s.refresh(ctx, closePeer, false)
 }
 
-func (s *Store) refresh(ctx context.Context, closePeer func(peer.ID) error, starting bool) error {
+func (s *Store) refresh(ctx context.Context, closePeer func(peer.ID) error, starting bool) (err error) {
 	s.refreshMu.Lock()
 	defer s.refreshMu.Unlock()
+	accepted := false
+	defer func() {
+		// Errors from closing revoked sessions come after the new
+		// revision was accepted: the fetch itself succeeded.
+		s.mu.Lock()
+		s.status.LastAttempt, s.status.LastError = time.Now(), ""
+		if err != nil && !accepted {
+			s.status.LastError = err.Error()
+		}
+		s.mu.Unlock()
+	}()
 	data, err := s.fetch(ctx)
 	if err != nil {
 		return err
@@ -212,6 +228,7 @@ func (s *Store) refresh(ctx context.Context, closePeer func(peer.ID) error, star
 			s.mu.Lock()
 			s.status.LastSuccess = time.Now()
 			s.mu.Unlock()
+			accepted = true
 			return nil
 		}
 	}
@@ -230,6 +247,7 @@ func (s *Store) refresh(ctx context.Context, closePeer func(peer.ID) error, star
 	defer s.mu.Unlock()
 	s.current.Store(next)
 	s.status.LastSuccess = time.Now()
+	accepted = true
 	if previous == nil {
 		return nil
 	}

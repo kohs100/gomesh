@@ -254,7 +254,7 @@ relay_service:
 1. **CLI pipe** (`gomesh dial` / `gomesh rsh`)
    - stdin/stdout 기반 RPC용 (borg serve 등)
    - CLI는 기본적으로 libp2p host를 띄우지 않고 **데몬 control socket을 경유** (identity 공유 문제 회피). control socket은 관리 통로일 뿐이고, CLI 세션의 경로 정책은 `cli.policy`
-   - control socket 접근 = 파일 권한 (모드 0660, 그룹 gomesh). 그룹 멤버는 모두 같은 권한
+   - control socket 접근 = 파일 권한 (모드 0660, 그룹 gomesh). 그룹 멤버는 모두 같은 권한. 프로토콜은 [control.md](control.md)
    - **stdout은 데이터 전용**, 로그와 오류는 stderr
    - `gomesh dial <peer> <service>`: stdin/stdout을 원격 서비스에 연결
    - `gomesh rsh --service <svc> <host> [ignored args...]`: ssh 호환. 첫 비옵션 인자를 host로 쓰고 나머지(원격 명령)는 무시. ssh 옵션 형태의 인자(`-o ...` 등)는 무시
@@ -521,6 +521,7 @@ relay_service:
 - `gomesh status [<alias>]`: 자기 노드(또는 지정한 노드)의 status
 - `gomesh status --all`: 전체 연결 구조와 노드별 현황
 - `gomesh metrics [<alias>|--all]`: metrics 서비스 조회 (6.1.1)
+- `gomesh registry [--json]`: 데몬이 쓰고 있는 registry 평문과 fetch 상태(마지막 성공·시도, 실패 이유). 봉인된 source의 내용을 확인하는 통로
 - `gomesh dial`, `gomesh rsh`: 2.2 참고
 - 메트릭(`gomesh metrics`): 경로 종류별 세션 수(릴레이 수별: direct / fwd 1단 / 2단 / …), DCUtR 성공·실패, fwd 경유 펀칭 성공·실패, 호스트 정보. 릴레이 사용량은 status
 
