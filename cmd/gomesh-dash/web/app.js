@@ -214,56 +214,59 @@ function topologyEdges(m) {
   return [...edges.values()];
 }
 
-function renderTopology(m) {
-  const svg = $("topology");
-  const W = 900, H = 460, cx = W / 2, cy = H / 2;
-  const relays = m.nodes.filter((n) => n.relay), others = m.nodes.filter((n) => !n.relay);
-  const pos = new Map();
-  const ring = (list, r, offset) => list.forEach((n, i) => {
-    const a = offset + (2 * Math.PI * i) / Math.max(1, list.length);
-    pos.set(n.alias, [cx + r * 1.7 * Math.cos(a), cy + r * Math.sin(a)]);
-  });
-  ring(relays, relays.length > 1 ? 90 : 0, -Math.PI / 2);
-  ring(others, 185, -Math.PI / 2 + Math.PI / Math.max(1, others.length));
-  const edges = topologyEdges(m).filter((e) => pos.has(e.a) && pos.has(e.b));
-  let html = `<ellipse class="ring" cx="${cx}" cy="${cy}" rx="${90 * 1.7}" ry="90"/><ellipse class="ring" cx="${cx}" cy="${cy}" rx="${185 * 1.7}" ry="185"/>`;
-  const edgeTip = [];
-  for (const [i, e] of edges.entries()) {
-    const [x1, y1] = pos.get(e.a), [x2, y2] = pos.get(e.b);
-    const cls = e.mode === "direct" ? (e.transports.has("tcp") ? "tcp" : "quic") : "circuit";
-    const d = `M${x1},${y1}L${x2},${y2}`;
-    html += `<path class="edge ${cls}" d="${d}"/>`;
-    if (e.mode === "direct" && e.transports.size > 1) html += `<path class="edge quic" d="${d}" stroke-dasharray="2 10"/>`;
-    html += `<path class="edge hit" data-edge="${i}" d="${d}"/>`;
-    edgeTip.push(`<b>${esc(e.a)} ↔ ${esc(e.b)}</b><br>${e.mode === "direct" ? "direct " + [...e.transports].join(" + ") : "circuit (signaling only)"}<br><span class="muted">since ${ago(e.since)}</span>`);
+// renderMatrix shows what every node reports about every other: row A,
+// column B is A's own connection list entry for B. A matrix stays readable
+// as links grow, and shows asymmetry (A sees B, B does not see A).
+function renderMatrix(m) {
+  const order = [...m.nodes].sort((a, b) => (b.relay - a.relay) || a.alias.localeCompare(b.alias));
+  const report = new Map();
+  for (const n of order) {
+    const row = new Map();
+    for (const c of n.status?.connections || []) {
+      const other = m.aliasOf(c.peer);
+      const cell = row.get(other) || { direct: new Set(), circuit: false, since: c.since };
+      if (c.mode === "direct") cell.direct.add(c.transport); else cell.circuit = true;
+      if (c.since < cell.since) cell.since = c.since;
+      row.set(other, cell);
+    }
+    const reserved = new Set(Object.keys(n.status?.reservations || {}).map(m.aliasOf));
+    report.set(n.alias, { row, reserved });
   }
-  for (const n of m.nodes) {
-    const [x, y] = pos.get(n.alias);
-    const down = !n.status && !n.noDaemon;
-    const cls = `node${down ? " down" : ""}${n.alias === selected ? " selected" : ""}`;
-    const shape = n.relay
-      ? `<rect class="${cls}" data-node="${esc(n.alias)}" x="${x - 11}" y="${y - 11}" width="22" height="22" rx="5"/>`
-      : `<circle class="${cls}" data-node="${esc(n.alias)}" cx="${x}" cy="${y}" r="10"/>`;
-    html += shape + `<text x="${x}" y="${y + 27}" text-anchor="middle">${esc(n.alias)}</text>`;
-  }
-  svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
-  svg.innerHTML = html;
-  svg.querySelectorAll("[data-edge]").forEach((el) => {
-    el.onmousemove = (evt) => showTip(evt, edgeTip[+el.dataset.edge]);
+  const tips = [];
+  const head = order.map((n) => `<th class="col${n.relay ? " relay" : ""}" scope="col"><span>${esc(n.alias)}</span></th>`).join("");
+  const rows = order.map((a) => {
+    const r = report.get(a.alias);
+    const cells = order.map((b) => {
+      if (a.alias === b.alias) return `<td class="self"></td>`;
+      if (!a.status) {
+        tips.push(`<b>${esc(a.alias)}</b> does not report (${a.noDaemon ? "no daemon" : "not answering"})`);
+        return `<td><span class="cell unknown" data-tip="${tips.length - 1}"></span></td>`;
+      }
+      const cell = r.row.get(b.alias);
+      const res = r.reserved.has(b.alias);
+      let cls = "none", what = "no connection";
+      if (cell?.direct.size) {
+        cls = cell.direct.size > 1 ? "both" : cell.direct.has("quic") ? "quic" : "tcp";
+        what = "direct " + [...cell.direct].join(" + ");
+      } else if (cell?.circuit) { cls = "circuit"; what = "circuit only (signaling through a relay)"; }
+      tips.push(`<b>${esc(a.alias)} → ${esc(b.alias)}</b><br>${what}${cell ? `<br><span class="muted">since ${ago(cell.since)}</span>` : ""}${res ? "<br>holds a relay reservation" : ""}`);
+      return `<td><span class="cell ${cls}${res ? " res" : ""}" data-tip="${tips.length - 1}"></span></td>`;
+    }).join("");
+    const state = a.status ? "" : a.noDaemon ? ' <span class="muted small">no daemon</span>' : ' <span class="err small">down</span>';
+    return `<tr class="${a.alias === selected ? "selected" : ""}"><th scope="row" data-node="${esc(a.alias)}">${a.relay ? '<span class="relaymark" title="relay">R</span>' : ""}${esc(a.alias)}${state}</th>${cells}</tr>`;
+  }).join("");
+  const table = $("matrix");
+  table.innerHTML = `<thead><tr><th class="corner"><span class="muted small">reports ↓ · about →</span></th>${head}</tr></thead><tbody>${rows}</tbody>`;
+  table.querySelectorAll("[data-tip]").forEach((el) => {
+    el.onmousemove = (evt) => showTip(evt, tips[+el.dataset.tip]);
     el.onmouseleave = hideTip;
+    el.onclick = (evt) => { evt.stopPropagation(); showTip(evt, tips[+el.dataset.tip]); }; // touch screens
   });
-  svg.querySelectorAll("[data-node]").forEach((el) => {
-    const n = m.nodes.find((x) => x.alias === el.dataset.node);
-    el.onmousemove = (evt) => showTip(evt, `<b>${esc(n.alias)}</b> ${n.relay ? "(relay)" : ""}<br>${n.status ? `${(n.status.connections || []).length} connections` : "not answering: " + esc(n.statusFailure || "")}`);
-    el.onmouseleave = hideTip;
-    el.onclick = () => select(n.alias);
-  });
-  $("topolegend").innerHTML =
-    `<span><svg width="26" height="8"><line x1="0" x2="26" y1="4" y2="4" style="stroke:var(--series-1)" stroke-width="2"/></svg>direct TCP</span>` +
-    `<span><svg width="26" height="8"><line x1="0" x2="26" y1="4" y2="4" style="stroke:var(--series-2)" stroke-width="2"/></svg>direct QUIC</span>` +
-    `<span><svg width="26" height="8"><line x1="0" x2="26" y1="4" y2="4" style="stroke:var(--neutral-mark)" stroke-width="2" stroke-dasharray="5 4"/></svg>circuit only</span>` +
-    `<span><svg width="14" height="14"><rect x="1" y="1" width="12" height="12" rx="3" style="fill:none;stroke:var(--text-primary)"/></svg>relay</span>` +
-    `<span><svg width="14" height="14"><circle cx="7" cy="7" r="6" style="fill:none;stroke:var(--critical)" stroke-dasharray="3 2" stroke-width="2"/></svg>not answering</span>`;
+  table.querySelectorAll("th[data-node]").forEach((th) => (th.onclick = () => select(th.dataset.node)));
+  $("matrixlegend").innerHTML =
+    `<span><span class="cell tcp"></span>direct TCP</span><span><span class="cell quic"></span>direct QUIC</span>` +
+    `<span><span class="cell both"></span>both</span><span><span class="cell circuit"></span>circuit only</span>` +
+    `<span><span class="cell none"></span>none</span><span><span class="cell tcp res"></span>reservation held</span>`;
 }
 
 function nodeState(n) {
@@ -282,16 +285,16 @@ function renderNodes(m) {
     const direct = (st?.connections || []).filter((c) => c.mode === "direct").length;
     const sessions = (st?.active_sessions_by_hop_count || []).reduce((a, b) => a + b, 0);
     return `<tr data-node="${esc(n.alias)}" class="${n.alias === selected ? "selected" : ""}">
-      <td><b>${esc(n.alias)}</b>${n.relay ? ' <span class="tag">relay</span>' : ""}<br>${(n.tags || []).filter((t) => t !== "relay").map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</td>
-      <td>${nodeState(n)}</td>
-      <td class="mono">${esc(st?.version || (st ? "older" : "–"))}</td>
-      <td class="num">${st ? st.registry_revision : "–"}</td>
-      <td class="num">${h ? duration(h.uptime_seconds) : "–"}</td>
-      <td><div class="meter"><svg class="spark" data-spark="${esc(n.alias)}"></svg><span class="pct">${h ? pct(h.cpu.utilization) : "–"}</span></div></td>
-      <td>${meter(mem)}</td>
-      <td>${fs ? meter(fs.u, `<span class="muted small">${esc(fs.mount)}</span>`) : "–"}</td>
-      <td class="num">${st ? direct : "–"}</td>
-      <td class="num">${st ? sessions : "–"}</td>
+      <td data-label="Node"><b>${esc(n.alias)}</b>${n.relay ? ' <span class="tag">relay</span>' : ""}<br>${(n.tags || []).filter((t) => t !== "relay").map((t) => `<span class="tag">${esc(t)}</span>`).join("")}</td>
+      <td data-label="State">${nodeState(n)}</td>
+      <td class="mono" data-label="Version">${esc(st?.version || (st ? "older" : "–"))}</td>
+      <td class="num" data-label="Rev">${st ? st.registry_revision : "–"}</td>
+      <td class="num" data-label="Uptime">${h ? duration(h.uptime_seconds) : "–"}</td>
+      <td data-label="CPU (1h)"><div class="meter"><svg class="spark" data-spark="${esc(n.alias)}"></svg><span class="pct">${h ? pct(h.cpu.utilization) : "–"}</span></div></td>
+      <td data-label="Memory">${meter(mem)}</td>
+      <td data-label="Fullest disk">${fs ? meter(fs.u, `<span class="muted small">${esc(fs.mount)}</span>`) : "–"}</td>
+      <td class="num" data-label="Direct">${st ? direct : "–"}</td>
+      <td class="num" data-label="Sessions">${st ? sessions : "–"}</td>
     </tr>`;
   });
   $("nodes").innerHTML = `<thead><tr><th>Node</th><th>State</th><th>Version</th><th class="num">Rev</th><th class="num">Uptime</th><th>CPU (1h)</th><th>Memory</th><th>Fullest disk</th><th class="num">Direct</th><th class="num">Sessions</th></tr></thead><tbody>${rows.join("")}</tbody>`;
@@ -324,18 +327,26 @@ function renderDetail(m) {
   if (h) html += storageHTML(h) + networkHTML(h);
   if (st || mt) html += meshHTML(m, st, mt);
   el.innerHTML = html;
+  // Every table scrolls on its own instead of widening the page.
+  el.querySelectorAll("table").forEach((t) => {
+    if (t.parentElement.classList.contains("tablewrap")) return;
+    const wrap = document.createElement("div");
+    wrap.className = "tablewrap";
+    t.replaceWith(wrap);
+    wrap.appendChild(t);
+  });
   if (n.history) {
-    const width = Math.max(300, Math.min(640, (el.clientWidth - 60) / 2));
+    const width = el.clientWidth < 700 ? Math.max(260, el.clientWidth - 30) : Math.min(640, (el.clientWidth - 60) / 2);
     lineChart($("chartcpu"), n.history.t, n.history.cpu, { width, height: 140, axis: true, label: "CPU" });
     lineChart($("chartmem"), n.history.t, n.history.mem, { width, height: 140, axis: true, label: "Memory" });
   }
 }
 
 function storageHTML(h) {
-  let html = `<h3>Filesystems</h3><div class="tablewrap"><table><thead><tr><th>Mount</th><th>Type</th><th>Source</th><th>Used</th><th class="num">Free</th><th class="num">Size</th></tr></thead><tbody>`;
+  let html = `<h3>Filesystems</h3><div class="tablewrap"><table><thead><tr><th>Mount</th><th>Used</th><th class="num">Free</th><th class="num">Size</th><th>Type</th><th>Source</th></tr></thead><tbody>`;
   for (const f of h.filesystems || []) {
     const u = f.total_bytes ? f.used_bytes / f.total_bytes : 0;
-    html += `<tr><td class="mono">${esc(f.mount)}</td><td>${esc(f.type)}</td><td class="mono">${esc(f.source)}</td><td>${meter(u)}</td><td class="num">${bytes(f.available_bytes)}</td><td class="num">${bytes(f.total_bytes)}</td></tr>`;
+    html += `<tr><td class="mono">${esc(f.mount)}</td><td>${meter(u)}</td><td class="num">${bytes(f.available_bytes)}</td><td class="num">${bytes(f.total_bytes)}</td><td>${esc(f.type)}</td><td class="mono">${esc(f.source)}</td></tr>`;
   }
   html += `</tbody></table></div>`;
   if ((h.md_arrays || []).length) {
@@ -406,6 +417,8 @@ function meshHTML(m, st, mt) {
 }
 
 // ---------- wiring ----------
+document.addEventListener("click", hideTip);
+window.addEventListener("scroll", hideTip, { passive: true });
 function select(alias) {
   selected = alias;
   render();
@@ -420,7 +433,7 @@ function render() {
   renderHeader(m);
   renderTiles(m, list);
   renderAlerts(list);
-  renderTopology(m);
+  renderMatrix(m);
   renderNodes(m);
   renderDetail(m);
 }
