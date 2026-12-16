@@ -134,6 +134,9 @@ inbound:                             # 들어오는 세션 허용 규칙. 기본
   - name: exit
     services: [internet]             # exit은 services 규칙으로만 허용됨
     from_tags: [lab]
+  - name: metrics
+    services: [metrics]              # 내장 metrics 서비스. 규칙이 있어야 열림 (status는 기본 허용)
+    from_tags: [owned]
 
 services:
   - name: borg
@@ -267,9 +270,20 @@ export BORG_RSH="gomesh rsh --nodaemon ~/.config/gomesh/config.yaml --service bo
 gomesh status            # 자기 노드
 gomesh status home-01    # 지정한 노드 (일반 세션과 같은 경로로 질의)
 gomesh status --all      # 모든 노드. 결과는 질의한 alias를 키로 묶음
+gomesh metrics [<alias>|--all]   # 같은 방식으로 metrics 조회
 ```
 
-연결, reservation, 경로 종류별 세션 수(릴레이 수별), DCUtR와 fwd 경유 펀칭의 성공·실패, 릴레이 사용량, registry revision과 마지막 fetch 시각 등을 JSON으로 출력함. 노드 식별은 peer ID로 하며, alias는 registry로 찾음.
+둘 다 JSON으로 출력함. 노드 식별은 peer ID로 하며, alias는 registry로 찾음.
+
+- `status`: 경로 탐색에 쓰이는 정보만 담음. 빌드 버전, 연결(상대, direct/circuit, 전송 방식), reservation, 릴레이 한도와 사용량, 홉 수별 열린 세션 수, registry revision과 마지막 fetch 시각. registry 멤버 전체가 기본으로 조회할 수 있음
+- `metrics`: 대시보드용. 서비스별 상태, 이 노드를 거쳐 가는 세션 목록(누가 누구와), 경로 종류별 세션 수, DCUtR와 fwd 경유 펀칭의 성공·실패, 데몬의 CPU·메모리, 그리고 호스트 정보(아래). **inbound 규칙에 `services: [metrics]`가 있어야** 다른 노드가 조회할 수 있음. 자기 노드는 control socket으로 항상 조회됨
+- 호스트 정보 (Linux, 데몬이 15초마다 수집. 권한 없는 계정으로 읽히는 것만):
+  - OS, 커널, 가동 시간, CPU 모델·개수·사용률·load average, 메모리·스왑, OOM kill 횟수
+  - 디스크 파일시스템별 용량 (ext4, xfs, btrfs, zfs 등. 장치당 한 번)
+  - NIC별 누적 바이트와 속도, 에러·드롭 (lo, veth 제외)
+  - 디스크별 읽기·쓰기 속도와 busy 비율
+  - md RAID 배열 상태 (degraded, 재구성 진행률)
+  - ZFS 풀 (1분마다 `zpool list` / `zpool status`): health, 용량, 단편화, scrub·resilver 상태, 장치별 상태와 에러 수, 데이터 에러 요약
 
 ## 경로 선택
 

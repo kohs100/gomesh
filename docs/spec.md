@@ -210,6 +210,9 @@ inbound:
   # - name: status
   #   services: [status]
   #   from_tags: [lab]
+  - name: metrics
+    services: [metrics]         # 내장 metrics 서비스. status와 달리 규칙이 있어야 열림
+    from_tags: [lab]
 
 services:
   - name: borg
@@ -424,7 +427,7 @@ relay_service:
 - underlay 규칙은 양쪽이 각자의 dial·accept에 그대로 적용함 (기관망 경계 너머 QUIC 금지 유지 → 경계 너머는 TCP로만 성립)
 - 시그널링 경로는 relay_policy의 `control` class (status 질의와 같음)
 - 응답 측 동시 처리 4개 상한. 넘치면 거부
-- 결과는 status의 `fwd_punch_success` / `fwd_punch_failure`
+- 결과는 metrics의 `fwd_punch_success` / `fwd_punch_failure`
 
 ## 5. 애플리케이션 레벨 중계 (`/gomesh/fwd`)
 
@@ -475,11 +478,27 @@ relay_service:
 
 ### 6.1 status 서비스
 - **모든 노드가 제공** (`/gomesh/status/1`, fwd 경로에서는 e2e 채널 안의 세션 종류 `status`)
-  - 공통: CPU, 메모리, 서비스 목록과 상태, 현재 연결(상대, direct/fwd, 전송 방식), reservation 현황, registry revision, 캐시 기동 여부, 마지막 registry fetch 성공 시각
-  - 릴레이 추가: 붙어 있는 노드 목록(전송 방식, 연결 시각), 릴레이끼리의 연결, `relay_service.limits`와 현재 사용량
+  - **경로 탐색(6.2)과 버전 확인에 필요한 것만** 담음: 빌드 버전(VCS revision), 현재 연결(상대, direct/circuit, 전송 방식, 연결 시각), reservation 현황, 홉 수별 열린 세션 수, registry revision, 캐시 기동 여부, 마지막 registry fetch 성공 시각
+  - 릴레이 추가: `relay_service.limits`와 현재 사용량(세션 수, 방향별 전달 바이트)
 - 조회는 일반 세션과 같은 경로(direct, fwd, 다단 fwd)로 감. 조회 전용 경로 없음
-- 권한: 기본은 registry 멤버 전체 허용. inbound ACL `services: [status]`로 제한 가능
+- 권한: 기본은 registry 멤버 전체 허용(탐색이 모든 노드에서 돌아야 하므로). inbound ACL `services: [status]`로 제한 가능
 - 요청 rate와 응답 크기에 상한
+
+### 6.1.1 metrics 서비스
+- **대시보드용**. status와 분리한 이유:
+  - 권한: 호스트 정보와 "누가 누구와 통신하는지"는 소유 노드에게만 보여야 함. status는 탐색 때문에 멤버 전체에 열려 있어야 함
+  - 비용: 탐색은 세션 수립 경로에 있음. 큰 응답이나 수집 작업이 끼면 fwd 세션 수립이 느려짐
+  - 호환: status는 버전이 다른 노드끼리 파싱하는 프로토콜이라 자주 바꾸지 않음. metrics는 대시보드만 읽으므로 항목이 자주 늘어도 됨
+- 내장 서비스 `metrics` (`/gomesh/service/1` 위의 서비스 이름). 구성의 서비스 이름으로 `status`, `metrics`는 쓸 수 없음
+- 권한: **inbound 규칙에 `services: [metrics]`가 있어야** 허용 (기본 거부). 자기 노드는 control socket으로 항상 조회
+- 내용: 서비스별 상태, 이 노드를 거쳐 가는 세션 목록(최대 256), 경로 종류별 누적 세션 수, DCUtR·fwd 경유 펀칭 성공·실패, 데몬 CPU 시간·Go 메모리, 호스트 정보
+- 호스트 정보는 데몬이 15초마다 백그라운드로 수집해 두고, 요청에는 마지막 값을 돌려줌 (속도 값은 직전 15초 평균). Linux에서 권한 없는 계정으로 읽히는 것만:
+  - `/proc`: CPU 사용률·load·모델, 메모리·스왑, OOM kill, 가동 시간, NIC 바이트·에러·드롭, 디스크 I/O
+  - `/proc/self/mountinfo` + statfs: 디스크 파일시스템 용량 (장치당 한 번, 하위 디렉터리 bind mount 제외, 네트워크 파일시스템 제외, 최대 64개)
+  - `/proc/mdstat`: md RAID 상태, degraded 여부, 재구성 진행률
+  - ZFS 모듈이 있으면 1분마다 `zpool list -Hp`와 `zpool status -p`(텍스트 파싱. JSON 출력은 OpenZFS 2.3부터): 풀별 health, 용량, 단편화, scrub·resilver 상태, 장치 트리와 장치별 에러 수, 데이터 에러 요약. `zpool`이 없으면 kstat의 풀 상태만
+  - 읽지 못한 항목은 `errors`에 남김
+- `--nodaemon`(outbound 전용)은 수집하지 않음. Linux가 아닌 OS는 호스트 이름·OS·CPU 개수만
 
 ### 6.2 탐색 (릴레이 트리워킹)
 - **직접 연결된 릴레이에서 시작해, status 응답에 나온 연결을 따라 넓혀 가는 너비 우선 탐색**
@@ -501,8 +520,9 @@ relay_service:
 - `gomesh keygen`: identity 키 생성 + peer ID 출력
 - `gomesh status [<alias>]`: 자기 노드(또는 지정한 노드)의 status
 - `gomesh status --all`: 전체 연결 구조와 노드별 현황
+- `gomesh metrics [<alias>|--all]`: metrics 서비스 조회 (6.1.1)
 - `gomesh dial`, `gomesh rsh`: 2.2 참고
-- 메트릭: 릴레이별 사용량, 세션 수, 경로 종류별 세션 수(릴레이 수별: direct / fwd 1단 / 2단 / …), DCUtR 성공·실패, fwd 경유 펀칭 성공·실패
+- 메트릭(`gomesh metrics`): 경로 종류별 세션 수(릴레이 수별: direct / fwd 1단 / 2단 / …), DCUtR 성공·실패, fwd 경유 펀칭 성공·실패, 호스트 정보. 릴레이 사용량은 status
 
 ## 8. 구현 순서 (v1)
 세션·경로 추상화를 먼저 안정화하고 프론트엔드를 그 위에 얹음. revoke의 핵심 자료구조(세션 색인, admission 락)는 초기 단계에서 구현함.

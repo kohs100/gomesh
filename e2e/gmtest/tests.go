@@ -86,7 +86,7 @@ func random(size int) []byte {
 }
 
 func (s *suite) routes(ctx context.Context, alias string) (hopCounts, error) {
-	st, err := s.status(ctx, alias)
+	st, err := s.metrics(ctx, alias)
 	if err != nil {
 		return hopCounts{}, err
 	}
@@ -204,12 +204,17 @@ func (s *suite) testFwdPunch(ctx context.Context) (string, error) {
 			return "", err
 		}
 		if connected(st, s.n("nat").peerID) {
-			ok, _ := st["fwd_punch_success"].(float64)
+			m, err := s.metrics(ctx, "local")
+			if err != nil {
+				return "", err
+			}
+			ok, _ := m["fwd_punch_success"].(float64)
 			detail, err := s.testDialPath(ctx, "local", "nat", 0)
 			return fmt.Sprintf("direct %v after the first session (fwd_punch_success %v); then %s", time.Since(start).Round(time.Second), ok, detail), err
 		}
 		if time.Since(start) > 60*time.Second {
-			return "", fmt.Errorf("no direct local↔nat connection after 60s (fwd_punch_failure %v)", st["fwd_punch_failure"])
+			m, _ := s.metrics(ctx, "local")
+			return "", fmt.Errorf("no direct local↔nat connection after 60s (fwd_punch_failure %v)", m["fwd_punch_failure"])
 		}
 		time.Sleep(time.Second)
 	}

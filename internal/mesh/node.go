@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"gomesh/internal/hostinfo"
 	"log"
 	"net"
 	"os"
@@ -47,6 +48,7 @@ type Node struct {
 	dialOnly        *sync.Map // underlay.Gater.Only: peer.ID → the one transport dials to it may use
 	directDone      chan struct{}
 	observability   telemetry
+	hostSampler     hostinfo.Sampler // host metrics for the metrics service (daemons only)
 	noise           *noise.Transport
 	forward         *forwardLimits
 	ctx             context.Context
@@ -149,6 +151,9 @@ func start(ctx context.Context, config Config, outbound bool) (n *Node, err erro
 	}
 	go n.maintain()
 	go n.maintainDirect()
+	if !outbound {
+		go n.hostSampler.Run(lifetime)
+	}
 	return n, nil
 }
 
@@ -419,7 +424,15 @@ func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path
 	}
 	defer release()
 	if proto == statusProtocol {
-		n.serveStatus(s)
+		n.serveReport(s, n.status())
+		return
+	}
+	if proto == serviceProtocol && req.Service == metricsService {
+		if req.Host != "" {
+			writeHeader(s, response{noServiceCode})
+			return
+		}
+		n.serveReport(s, n.metrics())
 		return
 	}
 	if proto == udpProtocol {

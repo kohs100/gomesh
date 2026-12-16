@@ -47,7 +47,7 @@ func run(ctx context.Context, args []string) error {
 			return usage()
 		}
 		return serve(ctx, args[1])
-	case "status":
+	case "status", "metrics":
 		if len(args) > 2 {
 			return usage()
 		}
@@ -55,7 +55,7 @@ func run(ctx context.Context, args []string) error {
 		if len(args) == 2 {
 			alias = args[1]
 		}
-		return mesh.ReadStatus(ctx, socket, alias, alias == "--all", os.Stdout)
+		return mesh.ReadStatus(ctx, socket, alias, alias == "--all", args[0] == "metrics", os.Stdout)
 	case "dial":
 		config, rest, err := nodaemonArg(args[1:])
 		if err != nil || len(rest) != 2 {
@@ -74,7 +74,7 @@ func run(ctx context.Context, args []string) error {
 }
 
 func usage() error {
-	return errors.New("usage: gomesh keygen <key-file> | seal-registry <registry.yaml> <out> | serve <config.yaml> | status [<alias>|--all] | dial [--nodaemon <config.yaml>] <peer> <service> | rsh [--nodaemon <config.yaml>] --service <service> <host>")
+	return errors.New("usage: gomesh keygen <key-file> | seal-registry <registry.yaml> <out> | serve <config.yaml> | status [<alias>|--all] | metrics [<alias>|--all] | dial [--nodaemon <config.yaml>] <peer> <service> | rsh [--nodaemon <config.yaml>] --service <service> <host>")
 }
 
 // sealRegistry writes the registry encrypted to every node it lists; the

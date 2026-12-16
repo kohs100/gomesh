@@ -222,7 +222,7 @@ func (c *Config) validate() error {
 	for _, s := range c.Services {
 		valid := s.Type == "subprocess" && len(s.Command) > 0 && s.Command[0] != "" && !s.AllowLocal && !s.AllowPrivate ||
 			s.Type == "exit" && len(s.Command) == 0
-		if s.Name == "" || s.Name == "status" || services[s.Name] || !valid {
+		if s.Name == "" || s.Name == statusService || s.Name == metricsService || services[s.Name] || !valid {
 			return fmt.Errorf("invalid or duplicate service %q", s.Name)
 		}
 		services[s.Name] = true

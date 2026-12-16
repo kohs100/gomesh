@@ -4,12 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"gomesh/internal/registry"
 	"io"
-	"runtime"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -59,24 +56,19 @@ type serviceStatus struct {
 	Active int64  `json:"active"`
 }
 
+// nodeStatus is what every registry member may ask for by default: what
+// path discovery and version checks need, nothing about the host or about
+// who talks to whom (that is nodeMetrics, behind an inbound rule).
 type nodeStatus struct {
-	ActiveSessions []int                    `json:"active_sessions_by_hop_count"`
-	Forwarded      []registry.SessionView   `json:"forwarded_sessions,omitempty"`
-	Truncated      bool                     `json:"truncated,omitempty"`
-	Revision       uint64                   `json:"registry_revision"`
-	FromCache      bool                     `json:"started_from_cache"`
-	Fetched        time.Time                `json:"last_registry_fetch"`
-	CPUSecs        float64                  `json:"cpu_seconds"`
-	Memory         uint64                   `json:"go_memory_bytes"`
-	Services       map[string]serviceStatus `json:"services"`
-	Connections    []connectionStatus       `json:"connections"`
-	Reservations   map[string]time.Time     `json:"reservations"`
-	RouteCounts    []uint64                 `json:"sessions_by_hop_count"`
-	PunchSuccess   uint64                   `json:"dcutr_success"`
-	PunchFailure   uint64                   `json:"dcutr_failure"`
-	FwdPunchOK     uint64                   `json:"fwd_punch_success"`
-	FwdPunchFailed uint64                   `json:"fwd_punch_failure"`
-	Relay          *relayStatus             `json:"relay,omitempty"`
+	Version        string               `json:"version"`
+	ActiveSessions []int                `json:"active_sessions_by_hop_count"`
+	Truncated      bool                 `json:"truncated,omitempty"`
+	Revision       uint64               `json:"registry_revision"`
+	FromCache      bool                 `json:"started_from_cache"`
+	Fetched        time.Time            `json:"last_registry_fetch"`
+	Connections    []connectionStatus   `json:"connections"`
+	Reservations   map[string]time.Time `json:"reservations"`
+	Relay          *relayStatus         `json:"relay,omitempty"`
 }
 
 type relayStatus struct {
@@ -89,23 +81,9 @@ type relayStatus struct {
 func (n *Node) status() nodeStatus {
 	r := n.registry.Snapshot()
 	fetch := n.registry.Status()
-	s := nodeStatus{Revision: r.Revision(), FromCache: fetch.StartedFromCache, Fetched: fetch.LastSuccess,
-		Services: map[string]serviceStatus{"status": {State: "available"}}, Reservations: make(map[string]time.Time)}
-	var memory runtime.MemStats
-	runtime.ReadMemStats(&memory)
-	s.Memory = memory.Sys
-	var usage syscall.Rusage
-	if syscall.Getrusage(syscall.RUSAGE_SELF, &usage) == nil {
-		s.CPUSecs = float64(usage.Utime.Nano()+usage.Stime.Nano()) / float64(time.Second)
-	}
-	for _, svc := range n.config.Services {
-		state := serviceStatus{State: "configured", Active: n.observability.services[svc.Name].Load()}
-		if state.Active > 0 {
-			state.State = "running"
-		}
-		s.Services[svc.Name] = state
-	}
-	s.ActiveSessions, s.Forwarded, s.Truncated = n.registry.SessionStatus(256)
+	s := nodeStatus{Version: buildVersion(), Revision: r.Revision(), FromCache: fetch.StartedFromCache, Fetched: fetch.LastSuccess,
+		Reservations: make(map[string]time.Time)}
+	s.ActiveSessions, _, _ = n.registry.SessionStatus(0)
 	s.ActiveSessions = trimCounts(s.ActiveSessions)
 	for _, conn := range n.host.Network().Conns() {
 		if len(s.Connections) >= 512 {
@@ -131,14 +109,6 @@ func (n *Node) status() nodeStatus {
 		}
 		return true
 	})
-	for i := range n.observability.routes {
-		s.RouteCounts = append(s.RouteCounts, n.observability.routes[i].Load())
-	}
-	s.RouteCounts = trimCounts(s.RouteCounts)
-	s.PunchSuccess = n.observability.punchSuccess.Load()
-	s.PunchFailure = n.observability.punchFailure.Load()
-	s.FwdPunchOK = n.observability.fwdPunchSuccess.Load()
-	s.FwdPunchFailed = n.observability.fwdPunchFailure.Load()
 	if r.IsRelay(n.host.ID()) {
 		f := n.forward
 		f.mu.Lock()
@@ -161,12 +131,13 @@ func trimCounts[T int | uint64](counts []T) []T {
 	return counts[:end]
 }
 
-func (n *Node) serveStatus(s sessionStream) {
+// serveReport answers a status or metrics query with value as JSON.
+func (n *Node) serveReport(s sessionStream, value any) {
 	if !n.observability.statusRate.Allow() {
 		writeHeader(s, response{relayOverloaded})
 		return
 	}
-	data, err := json.Marshal(n.status())
+	data, err := json.Marshal(value)
 	if err != nil || len(data) > statusSize || writeHeader(s, response{okCode}) != nil {
 		s.Reset()
 		return
@@ -176,31 +147,40 @@ func (n *Node) serveStatus(s sessionStream) {
 	}
 }
 
-func decodeStatus(s io.Reader) (nodeStatus, error) {
-	var value nodeStatus
+func decodeReport[T any](s io.Reader) (T, error) {
+	var value T
 	data, err := io.ReadAll(io.LimitReader(s, statusSize+1))
 	if err != nil {
 		return value, err
 	}
 	if len(data) > statusSize {
-		return value, errors.New("status response exceeds size limit")
+		return value, errors.New("response exceeds size limit")
 	}
 	return value, json.Unmarshal(data, &value)
 }
 
-func (n *Node) queryStatus(ctx context.Context, alias string) (nodeStatus, error) {
+func decodeStatus(s io.Reader) (nodeStatus, error) { return decodeReport[nodeStatus](s) }
+
+// queryReport asks alias for its status or metrics (service), or answers
+// from local when alias is this node.
+func queryReport[T any](ctx context.Context, n *Node, alias, service string, local func() T) (T, error) {
 	if self, _ := n.registry.Self(); alias == "" || alias == self {
-		return n.status(), nil
+		return local(), nil
 	}
-	s, release, err := n.openSession(ctx, alias, request{Service: "status"}, "control", true)
+	var zero T
+	s, release, err := n.openSession(ctx, alias, request{Service: service}, "control", true)
 	if err != nil {
-		return nodeStatus{}, err
+		return zero, err
 	}
 	defer release()
 	defer s.Close()
 	s.SetDeadline(time.Now().Add(setupTimeout))
 	s.CloseWrite()
-	return decodeStatus(s)
+	return decodeReport[T](s)
+}
+
+func (n *Node) queryStatus(ctx context.Context, alias string) (nodeStatus, error) {
+	return queryReport(ctx, n, alias, statusService, n.status)
 }
 
 func parallelItems[T any](ctx context.Context, items []T, work func(T)) {

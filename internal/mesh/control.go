@@ -20,6 +20,7 @@ import (
 
 type controlRequest struct {
 	Status  bool   `json:"status,omitempty"`
+	Metrics bool   `json:"metrics,omitempty"` // with Status: the metrics service instead
 	All     bool   `json:"all,omitempty"`
 	Alias   string `json:"alias"`
 	Service string `json:"service"`
@@ -276,20 +277,28 @@ func DialService(ctx context.Context, socket, alias, service string, in io.Reade
 	}
 }
 
-type statusResult struct {
-	Nodes    map[string]nodeStatus `json:"nodes"`
-	Failures map[string]string     `json:"failures,omitempty"`
+type reportResult[T any] struct {
+	Nodes    map[string]T      `json:"nodes"`
+	Failures map[string]string `json:"failures,omitempty"`
 }
 
 func (n *Node) statusControl(ctx context.Context, conn *net.UnixConn, req controlRequest) {
-	result := statusResult{Nodes: make(map[string]nodeStatus), Failures: make(map[string]string)}
+	if req.Metrics {
+		reportControl(ctx, n, conn, req, n.queryMetrics)
+	} else {
+		reportControl(ctx, n, conn, req, n.queryStatus)
+	}
+}
+
+func reportControl[T any](ctx context.Context, n *Node, conn *net.UnixConn, req controlRequest, query func(context.Context, string) (T, error)) {
+	result := reportResult[T]{Nodes: make(map[string]T), Failures: make(map[string]string)}
 	aliases := []string{req.Alias}
 	if req.All {
 		aliases = n.registry.Snapshot().Aliases()
 	}
 	var mu sync.Mutex
 	parallelItems(ctx, aliases, func(alias string) {
-		value, err := n.queryStatus(ctx, alias)
+		value, err := query(ctx, alias)
 		mu.Lock()
 		defer mu.Unlock()
 		if err != nil {
@@ -308,7 +317,9 @@ func (n *Node) statusControl(ctx context.Context, conn *net.UnixConn, req contro
 	}
 }
 
-func ReadStatus(ctx context.Context, socket, alias string, all bool, out io.Writer) error {
+// ReadStatus prints the status (or with metrics, the metrics) of alias,
+// of this node when alias is empty, or of every node with all.
+func ReadStatus(ctx context.Context, socket, alias string, all, metrics bool, out io.Writer) error {
 	dialer := net.Dialer{Timeout: setupTimeout}
 	conn, err := dialer.DialContext(ctx, "unix", socket)
 	if err != nil {
@@ -318,10 +329,10 @@ func ReadStatus(ctx context.Context, socket, alias string, all bool, out io.Writ
 	stop := context.AfterFunc(ctx, func() { conn.Close() })
 	defer stop()
 	conn.SetDeadline(time.Now().Add(60 * time.Second))
-	if err := writeHeader(conn, controlRequest{Alias: alias, Status: true, All: all}); err != nil {
+	if err := writeHeader(conn, controlRequest{Alias: alias, Status: true, Metrics: metrics, All: all}); err != nil {
 		return err
 	}
-	var result statusResult
+	var result reportResult[json.RawMessage]
 	if err := json.NewDecoder(io.LimitReader(conn, 32<<20)).Decode(&result); err != nil {
 		return err
 	}

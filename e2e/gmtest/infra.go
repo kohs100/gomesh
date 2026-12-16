@@ -509,17 +509,26 @@ func (s *suite) teardown() {
 
 // status returns alias's own status, read through its control socket.
 func (s *suite) status(ctx context.Context, alias string) (map[string]any, error) {
+	return s.readReport(ctx, alias, "status")
+}
+
+// metrics returns alias's own metrics (session counts, punch results).
+func (s *suite) metrics(ctx context.Context, alias string) (map[string]any, error) {
+	return s.readReport(ctx, alias, "metrics")
+}
+
+func (s *suite) readReport(ctx context.Context, alias, kind string) (map[string]any, error) {
 	n := s.n(alias)
 	var out string
 	var err error
 	if n.host == "" {
-		cmd := s.gomesh("status")
+		cmd := s.gomesh(kind)
 		cmd.Env = append(os.Environ(), "GOMESH_CONTROL_SOCKET="+alias+".sock")
 		var b []byte
 		b, err = cmd.Output()
 		out = string(b)
 	} else {
-		out, err = s.sh(ctx, n.host, "GOMESH_CONTROL_SOCKET="+alias+".sock ./gomesh status", nil)
+		out, err = s.sh(ctx, n.host, "GOMESH_CONTROL_SOCKET="+alias+".sock ./gomesh "+kind, nil)
 	}
 	if err != nil {
 		return nil, err
@@ -528,12 +537,12 @@ func (s *suite) status(ctx context.Context, alias string) (map[string]any, error
 		Nodes map[string]map[string]any `json:"nodes"`
 	}
 	if err := json.Unmarshal([]byte(out), &result); err != nil {
-		return nil, fmt.Errorf("status %s: %w", alias, err)
+		return nil, fmt.Errorf("%s %s: %w", kind, alias, err)
 	}
 	for _, v := range result.Nodes {
 		return v, nil
 	}
-	return nil, fmt.Errorf("status %s: empty", alias)
+	return nil, fmt.Errorf("%s %s: empty", kind, alias)
 }
 
 // hopCounts are sessions by number of relays (index 0 = direct).

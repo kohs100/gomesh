@@ -3,12 +3,14 @@ package mesh
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -95,7 +97,7 @@ nodes:
 	port := uint16(listener.Addr().(*net.TCPAddr).Port)
 	bConfig := makeConfig("b", bKey)
 	bConfig.Inbound = []Rule{
-		{Services: []string{"echo", "absent"}, FromPeers: []string{"a"}},
+		{Services: []string{"echo", "absent", "metrics"}, FromPeers: []string{"a"}},
 		{Proto: protocols{"tcp"}, Ports: []string{fmt.Sprint(port)}, FromPeers: []string{"a"}},
 		{Proto: protocols{"udp"}, Ports: []string{fmt.Sprint(udpPort)}, FromPeers: []string{"a"}},
 	}
@@ -187,11 +189,24 @@ nodes:
 		}
 	}
 	stdout.Reset()
-	if err := ReadStatus(ctx, aConfig.Control.Socket, "--all", true, &stdout); err != nil {
+	if err := ReadStatus(ctx, aConfig.Control.Socket, "--all", true, false, &stdout); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(stdout.String(), `"a": {`) || !strings.Contains(stdout.String(), `"b": {`) {
+	if !strings.Contains(stdout.String(), `"a": {`) || !strings.Contains(stdout.String(), `"b": {`) ||
+		strings.Contains(stdout.String(), `"host"`) || !strings.Contains(stdout.String(), `"version"`) {
 		t.Fatalf("unexpected mesh status: %s", stdout.String())
+	}
+	// b's rule lets a read its metrics; a answers its own from the control socket.
+	stdout.Reset()
+	if err := ReadStatus(ctx, aConfig.Control.Socket, "b", false, true, &stdout); err != nil {
+		t.Fatal(err)
+	}
+	var metrics reportResult[nodeMetrics]
+	if err := json.Unmarshal(stdout.Bytes(), &metrics); err != nil {
+		t.Fatal(err)
+	}
+	if m := metrics.Nodes["b"]; m.Services["echo"].State == "" || (runtime.GOOS == "linux" && (m.Host == nil || m.Host.Memory.Total == 0)) {
+		t.Fatalf("unexpected metrics: %s", stdout.String())
 	}
 
 	frontendCtx, stopListeners := context.WithCancel(ctx)
