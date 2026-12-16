@@ -3,5 +3,4 @@
 /e2e/hosts.json
 /test_environment.md
 /plan_nodemap.txt
-/registry.draft.yaml
-/deploy/id_gomesh_rsa.pub
+/deploy-hsko-network/
