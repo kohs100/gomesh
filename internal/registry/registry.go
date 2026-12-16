@@ -26,10 +26,12 @@ type Node struct {
 type rule struct {
 	Name  string
 	Match struct {
-		LocalTags     []string       `yaml:"local_tags"`
-		RemoteIPNotIn []netip.Prefix `yaml:"remote_ip_not_in"`
+		LocalTags []string `yaml:"local_tags"`
+		// Each entry is a CIDR or the name of an underlay.ip_sets entry.
+		RemoteIPNotIn []string `yaml:"remote_ip_not_in"`
 	}
-	DenyTransports []string `yaml:"deny_transports"`
+	DenyTransports []string       `yaml:"deny_transports"`
+	remoteIPNotIn  []netip.Prefix // RemoteIPNotIn with the sets expanded
 }
 
 type document struct {
@@ -43,7 +45,10 @@ type document struct {
 	Nodes    map[string]Node
 	Underlay struct {
 		Defaults struct{ Transports []string }
-		Rules    []rule
+		// IPSets names lists of CIDRs that rules can use in place of a
+		// CIDR, e.g. an organization's address blocks.
+		IPSets map[string][]netip.Prefix `yaml:"ip_sets"`
+		Rules  []rule
 	}
 	RelayPolicy struct {
 		Classes map[string]struct {
@@ -132,9 +137,26 @@ func Parse(data []byte) (*Registry, error) {
 	if err := validateTransports(doc.Underlay.Defaults.Transports); err != nil {
 		return nil, err
 	}
-	for _, r := range doc.Underlay.Rules {
+	for name, set := range doc.Underlay.IPSets {
+		if !label.MatchString(name) || len(set) == 0 {
+			return nil, fmt.Errorf("invalid underlay ip set %q", name)
+		}
+	}
+	for i := range doc.Underlay.Rules {
+		r := &doc.Underlay.Rules[i]
 		if err := validateTransports(r.DenyTransports); err != nil {
 			return nil, fmt.Errorf("underlay rule %q: %w", r.Name, err)
+		}
+		for _, entry := range r.Match.RemoteIPNotIn {
+			if set, ok := doc.Underlay.IPSets[entry]; ok {
+				r.remoteIPNotIn = append(r.remoteIPNotIn, set...)
+				continue
+			}
+			prefix, err := netip.ParsePrefix(entry)
+			if err != nil {
+				return nil, fmt.Errorf("underlay rule %q: %q is neither a CIDR nor an ip set", r.Name, entry)
+			}
+			r.remoteIPNotIn = append(r.remoteIPNotIn, prefix)
 		}
 	}
 	return &Registry{doc: doc, aliases: aliases, content: bytes.Clone(data)}, nil
@@ -176,7 +198,7 @@ func (r *Registry) AllowsTransport(alias string, remote netip.Addr, transport st
 		if !slices.Contains(rule.DenyTransports, transport) || !hasTags(local.Tags, rule.Match.LocalTags) {
 			continue
 		}
-		if !slices.ContainsFunc(rule.Match.RemoteIPNotIn, func(p netip.Prefix) bool { return p.Contains(remote.Unmap()) }) {
+		if !slices.ContainsFunc(rule.remoteIPNotIn, func(p netip.Prefix) bool { return p.Contains(remote.Unmap()) }) {
 			return false
 		}
 	}

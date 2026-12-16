@@ -60,11 +60,14 @@ nodes:
 underlay:
   defaults:
     transports: [tcp, quic]
+  ip_sets:                      # 이름 붙인 CIDR 목록 (이름은 alias와 같은 규칙, 빈 목록 불가). 기관의 AS 대역, LAN 전체 등
+    campus: ['10.10.0.0/16', '10.20.0.0/16']
+    lan: ['192.168.0.0/16', 'fc00::/7']
   rules:
     - name: udpwall-boundary
       match:
         local_tags: [udpwall]
-        remote_ip_not_in: ['10.10.0.0/16']
+        remote_ip_not_in: [campus, lan, '203.0.113.0/24']   # 항목마다 CIDR 또는 ip_sets 이름. 정의되지 않은 이름이면 registry 거부
       deny_transports: [quic]
 
 relay_policy:

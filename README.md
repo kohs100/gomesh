@@ -56,9 +56,12 @@ nodes:
     relay: {enabled: true}
 
 underlay:                         # 전송 방식 제한 (예: 경계를 넘는 UDP 금지)
+  ip_sets:                        # 규칙에서 CIDR 대신 이름으로 쓰는 대역 묶음
+    campus: ['192.0.2.0/24', '198.51.100.0/24']
+    lan: ['10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16', 'fc00::/7']
   rules:
     - name: udpwall-boundary
-      match: {local_tags: [udpwall], remote_ip_not_in: ['192.0.2.0/24']}
+      match: {local_tags: [udpwall], remote_ip_not_in: [campus, lan]}   # CIDR와 ip_sets 이름을 섞어 쓸 수 있음
       deny_transports: [quic]
 
 relay_policy:                     # fwd에 쓸 수 있는 릴레이를 class별 태그(AND)로 제한
