@@ -18,18 +18,25 @@
 #                      ~/bin/gomesh, no daemon
 # Arguments take the mode from the hosts file, else daemon.
 #
+# A daemon with open sessions (a borg backup, an ssh login) is not
+# restarted: the script waits up to --wait seconds (default 300) for them to
+# end, then skips the host and lists it at the end (exit status 3).
+#
 # GOMESH_SSH_KEY: identity file for the gomesh account (optional).
 set -euo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
 hosts_file=$root/deploy/hosts
 force=0
+wait_limit=300
+skipped=()
 args=()
 while [ $# -gt 0 ]; do
 	case $1 in
 	--force) force=1 ;;
 	--hosts) hosts_file=$2; shift ;;
-	-h | --help) sed -n '2,23p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	--wait) wait_limit=$2; shift ;;
+	-h | --help) sed -n '2,27p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 	-*) echo "unknown option $1" >&2; exit 2 ;;
 	*) args+=("$1") ;;
 	esac
@@ -96,6 +103,10 @@ status=$(timeout 15 "$bin" status 2>/dev/null | tr -d "\n" | grep -o "\"registry
 echo "$state restarts=$restarts ${status:-no status}"
 [ "$state" = active ] && [ "$restarts" = 0 ] && [ -n "$status" ]'
 
+# Sessions open on the daemon, run on the host (0 if it does not answer).
+sessions='
+timeout 15 "$bin" status 2>/dev/null | tr -d " \n" | grep -o "\"active_sessions_by_hop_count\":\[[0-9,]*\]" | grep -o "[0-9][0-9]*" | awk "{s+=\$1} END {print s+0}"'
+
 for host in "${order[@]}"; do
 	m=${mode[$host]:-daemon}
 	if [ "$m" = nodaemon ]; then bin='~/bin/gomesh'; else bin=/opt/gomesh/bin/gomesh; fi
@@ -117,6 +128,20 @@ for host in "${order[@]}"; do
 		echo "$host: already ${want:0:12}, config current, skipped"
 		continue
 	fi
+	if [ "$m" != nodaemon ]; then
+		waited=0
+		while open=$(remote "$host" "bin=$bin; $sessions") && [ "${open:-0}" -gt 0 ]; do
+			if [ $waited -ge "$wait_limit" ]; then break; fi
+			[ $waited = 0 ] && echo "$host: $open open session(s); waiting up to ${wait_limit}s"
+			sleep 10
+			waited=$((waited + 10))
+		done
+		if [ "${open:-0}" -gt 0 ]; then
+			echo "$host: still $open open session(s); skipped (rerun later)"
+			skipped+=("$host")
+			continue
+		fi
+	fi
 	upload "$host" "bin=$bin; cat > \$bin.new && chmod 0755 \$bin.new && { [ ! -e \$bin ] || cp -p \$bin \$bin.prev; } && mv \$bin.new \$bin" <"$file"
 	if [ $config_changed = 1 ]; then
 		upload "$host" "cfg=$cfg; umask 077; cat > \$cfg.new && { [ ! -e \$cfg ] || cp -p \$cfg \$cfg.prev; } && mv \$cfg.new \$cfg" <"$config"
@@ -136,3 +161,7 @@ for host in "${order[@]}"; do
 	remote "$host" "bin=$bin; $restore && systemctl --user restart gomesh && $check" >&2 || true
 	exit 1
 done
+if [ ${#skipped[@]} -gt 0 ]; then
+	echo "skipped with open sessions: ${skipped[*]}" >&2
+	exit 3
+fi
