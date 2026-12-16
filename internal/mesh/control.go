@@ -26,6 +26,9 @@ type controlRequest struct {
 }
 
 func (n *Node) ServeControl(ctx context.Context) error {
+	if n.config.Control.Socket == "" {
+		return errors.New("control.socket is required to run the daemon")
+	}
 	name := n.config.Control.Group
 	if name == "" {
 		name = "gomesh"
@@ -168,15 +171,8 @@ func (n *Node) handleControl(ctx context.Context, conn *net.UnixConn) {
 	}
 	stream, release, err := n.open(ctx, req.Alias, request{Service: req.Service})
 	if err != nil {
-		// Only the destination's own verdicts keep their code. Everything
-		// else (NO_ROUTE, TARGET_NOT_CONNECTED, RELAY_OVERLOADED, ...) means
-		// no path was set up and maps to PATH_FAILED, with the detail kept.
-		var status sessionError
-		if errors.As(err, &status) && (status == deniedCode || status == noServiceCode || status == refusedCode) {
-			writeHeader(conn, controlReply{Code: string(status)})
-		} else {
-			writeHeader(conn, controlReply{Code: "PATH_FAILED", Message: err.Error()})
-		}
+		failure := dialFailure(err)
+		writeHeader(conn, controlReply{Code: failure.Code, Message: failure.Message})
 		return
 	}
 	defer release()

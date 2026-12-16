@@ -132,13 +132,14 @@ relay_policy:
 다른 노드가 알 필요 없는 정보: 프론트엔드, inbound 접근 제어, 서비스, (릴레이라면) 릴레이 제한.
 
 ```yaml
+# 경로(이 파일 경로 포함)의 ~/는 gomesh를 실행하는 유저의 홈($HOME)으로 풂. ~user는 미지원. registry source가 URL이면 그대로
 node:
   alias: lab-01
-  private_key: /etc/gomesh/identity.key
+  private_key: ~/.config/gomesh/identity.key
 
 registry:
   source: https://example.com/registry.yaml
-  cache: /var/lib/gomesh/registry.cache.yaml
+  cache: ~/.config/gomesh/registry.cache.yaml
 
 control:
   socket: /var/lib/gomesh/control.sock   # CLI ↔ 데몬 관리 통로 (dial/rsh 세션 요청, status 등). 모드 0660
@@ -161,7 +162,7 @@ listeners:
   - name: restricted-socks
     type: socks5
     listen: '0.0.0.0:1081'
-    auth: {type: userpass, credentials_file: /etc/mesh/users}   # 파일 모드 0600
+    auth: {type: userpass, credentials_file: ~/.config/gomesh/users}   # 파일 모드 0600
     policy:
       # allow_fwd 없음 → direct(DCUtR 포함)만 허용
       bandwidth: 10Mbps
@@ -240,7 +241,7 @@ relay_service:
 
 1. **CLI pipe** (`gomesh dial` / `gomesh rsh`)
    - stdin/stdout 기반 RPC용 (borg serve 등)
-   - CLI는 libp2p host를 띄우지 않고 **데몬 control socket을 경유** (identity 공유 문제 회피). control socket은 관리 통로일 뿐이고, CLI 세션의 경로 정책은 `cli.policy`
+   - CLI는 기본적으로 libp2p host를 띄우지 않고 **데몬 control socket을 경유** (identity 공유 문제 회피). control socket은 관리 통로일 뿐이고, CLI 세션의 경로 정책은 `cli.policy`
    - control socket 접근 = 파일 권한 (모드 0660, 그룹 gomesh). 그룹 멤버는 모두 같은 권한
    - **stdout은 데이터 전용**, 로그와 오류는 stderr
    - `gomesh dial <peer> <service>`: stdin/stdout을 원격 서비스에 연결
@@ -250,6 +251,12 @@ relay_service:
      export BORG_REPO="ssh://lab-01/backup/repo"
      ```
    - 종료: 정상 EOF면 exit 0, 세션 reset·거부·경로 실패면 0이 아닌 코드 (원인별 코드 구분)
+   - **`--nodaemon <config.yaml>`** (`dial`, `rsh`): 데몬 없이 CLI 프로세스 안에서 노드를 띄워 세션 하나를 열고, 세션이 끝나면 종료. 데몬을 둘 수 없는 호스트(DSM 등)의 borg용
+     - **outbound 전용 노드**: 세션·fwd 프로토콜 처리기를 등록하지 않고(들어오는 세션은 모두 실패), registry가 릴레이로 지정해도 릴레이 서비스를 열지 않음. 구성의 `inbound`, `services`, `listeners`는 무시. 경로 정책은 `cli.policy`
+     - 종료 코드는 데몬 경유와 같음. `control.socket`은 필요 없음 (데몬만 요구)
+     - 세션을 열기 전에 데몬이 백그라운드에서 갖춰 두는 상태를 기다림: 목적지에 registry endpoint가 있으면 먼저 그냥 dial. 아니면(또는 실패하면) registry의 릴레이 연결(최대 10초. DCUtR과 fwd 모두 연결된 릴레이에서 시작함), hole punching 준비(최대 10초. libp2p는 identify로 공인 주소를 알아야 켬), 그다음 데몬의 업그레이드와 같은 순서(dial·DCUtR, fwd 경유 펀칭)를 동기로 시도. 열린 세션은 경로를 옮기지 않으므로 오래 가는 borg 세션이 fwd로 시작하지 않게 하려는 것. 모두 실패하면 `cli.policy`대로 fwd로 열거나 실패
+     - 그래서 시작이 데몬 경유보다 느림 (NAT 뒤 목적지면 수 초에서 수십 초). 한 번 열어 오래 쓰는 borg에는 문제없음
+   - **같은 identity로 두 프로세스 금지**: `serve`와 `--nodaemon` 모두 키 파일에 `flock`을 걸고, 이미 잡혀 있으면 기동 실패. 같은 호스트만 검사함. 다른 호스트에서 같은 키를 쓰는 것은 검사하지 않음(운영 규칙: 키는 호스트마다 따로)
    - 서버 측 `services.<name>`이 세션마다 subprocess를 띄워 stdio를 연결. 명령은 서버 구성에 고정
      - 클라이언트 stdin EOF → subprocess stdin close (half-close 전달)
      - subprocess stdout EOF → 세션 쓰기 방향 close

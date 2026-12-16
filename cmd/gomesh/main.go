@@ -51,41 +51,81 @@ func run(ctx context.Context, args []string) error {
 		}
 		return mesh.ReadStatus(ctx, socket, alias, alias == "--all", os.Stdout)
 	case "dial":
-		if len(args) != 3 {
+		config, rest, err := nodaemonArg(args[1:])
+		if err != nil || len(rest) != 2 {
 			return usage()
 		}
-		return mesh.DialService(ctx, socket, args[1], args[2], os.Stdin, os.Stdout)
+		return dial(ctx, socket, config, rest[0], rest[1])
 	case "rsh":
-		alias, service, err := rshArgs(args[1:])
+		config, alias, service, err := rshArgs(args[1:])
 		if err != nil {
 			return err
 		}
-		return mesh.DialService(ctx, socket, alias, service, os.Stdin, os.Stdout)
+		return dial(ctx, socket, config, alias, service)
 	default:
 		return usage()
 	}
 }
 
 func usage() error {
-	return errors.New("usage: gomesh keygen <key-file> | serve <config.yaml> | status [<alias>|--all] | dial <peer> <service> | rsh --service <service> <host>")
+	return errors.New("usage: gomesh keygen <key-file> | serve <config.yaml> | status [<alias>|--all] | dial [--nodaemon <config.yaml>] <peer> <service> | rsh [--nodaemon <config.yaml>] --service <service> <host>")
 }
 
-func rshArgs(args []string) (alias, service string, err error) {
+// dial connects stdin/stdout to a service: through the daemon's control
+// socket, or with --nodaemon through a node started in this process.
+func dial(ctx context.Context, socket, config, alias, service string) error {
+	if config == "" {
+		return mesh.DialService(ctx, socket, alias, service, os.Stdin, os.Stdout)
+	}
+	cfg, err := mesh.LoadConfig(config)
+	if err != nil {
+		return err
+	}
+	return mesh.DialServiceNoDaemon(ctx, cfg, alias, service, os.Stdin, os.Stdout)
+}
+
+// nodaemonArg takes a leading --nodaemon <config> (or --nodaemon=<config>).
+func nodaemonArg(args []string) (config string, rest []string, err error) {
+	switch {
+	case len(args) > 0 && args[0] == "--nodaemon":
+		if len(args) < 2 || args[1] == "" {
+			return "", nil, usage()
+		}
+		return args[1], args[2:], nil
+	case len(args) > 0 && strings.HasPrefix(args[0], "--nodaemon="):
+		config = strings.TrimPrefix(args[0], "--nodaemon=")
+		if config == "" {
+			return "", nil, usage()
+		}
+		return config, args[1:], nil
+	}
+	return "", args, nil
+}
+
+func rshArgs(args []string) (config, alias, service string, err error) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		switch {
-		case arg == "--service":
+		case arg == "--service" || arg == "--nodaemon":
 			i++
-			if i == len(args) {
-				return "", "", usage()
+			if i == len(args) || args[i] == "" {
+				return "", "", "", usage()
 			}
-			service = args[i]
+			if arg == "--service" {
+				service = args[i]
+			} else {
+				config = args[i]
+			}
 		case strings.HasPrefix(arg, "--service="):
 			service = strings.TrimPrefix(arg, "--service=")
+		case strings.HasPrefix(arg, "--nodaemon="):
+			if config = strings.TrimPrefix(arg, "--nodaemon="); config == "" {
+				return "", "", "", usage()
+			}
 		case arg == "--":
 			i++
 			if i == len(args) {
-				return "", "", usage()
+				return "", "", "", usage()
 			}
 			arg = args[i]
 			fallthrough
@@ -95,14 +135,14 @@ func rshArgs(args []string) (alias, service string, err error) {
 				arg = host
 			}
 			if arg == "" || service == "" {
-				return "", "", usage()
+				return "", "", "", usage()
 			}
-			return arg, service, nil
+			return config, arg, service, nil
 		case len(arg) == 2 && strings.ContainsRune("BbcDEeFIiJLlmOoPpQRSWw", rune(arg[1])):
 			i++
 		}
 	}
-	return "", "", usage()
+	return "", "", "", usage()
 }
 
 func serve(ctx context.Context, path string) error {

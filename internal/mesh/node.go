@@ -32,6 +32,7 @@ import (
 	ma "github.com/multiformats/go-multiaddr"
 	ms "github.com/multiformats/go-multistream"
 	"golang.org/x/sync/singleflight"
+	"golang.org/x/sys/unix"
 	"golang.org/x/time/rate"
 )
 
@@ -40,6 +41,8 @@ func init() {
 }
 
 type Node struct {
+	keyLock         *os.File
+	outbound        bool // StartOutbound: opens sessions, serves none
 	directDone      chan struct{}
 	observability   telemetry
 	noise           *noise.Transport
@@ -58,10 +61,36 @@ type Node struct {
 	config          Config
 }
 
+// Start starts the node a daemon runs: it serves sessions to this node,
+// forwards for others and, when the registry says so, runs a relay.
 func Start(ctx context.Context, config Config) (*Node, error) {
+	return start(ctx, config, false)
+}
+
+// StartOutbound starts a node that only opens sessions, for a one-shot CLI
+// without a daemon (dial/rsh --nodaemon). It serves nothing: no protocol
+// handlers for sessions or forwarding, and no relay service even if the
+// registry marks this node as a relay.
+func StartOutbound(ctx context.Context, config Config) (*Node, error) {
+	return start(ctx, config, true)
+}
+
+func start(ctx context.Context, config Config, outbound bool) (n *Node, err error) {
 	if err := config.validate(); err != nil {
 		return nil, err
 	}
+	// One process per identity on this host: a second instance with the
+	// same peer ID would make other nodes route its sessions to the wrong
+	// process. Released when the node closes (or the process dies).
+	keyLock, err := lockIdentity(config.Node.PrivateKey)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if err != nil {
+			keyLock.Close()
+		}
+	}()
 	key, err := identity.Load(config.Node.PrivateKey)
 	if err != nil {
 		return nil, err
@@ -96,7 +125,8 @@ func Start(ctx context.Context, config Config) (*Node, error) {
 		return nil, err
 	}
 	lifetime, cancel := context.WithCancel(ctx)
-	n := &Node{
+	n = &Node{
+		keyLock: keyLock, outbound: outbound,
 		host: h, noise: transport, forward: newForwardLimits(config.RelayService.Limits), registry: store, config: config, ctx: lifetime, cancel: cancel,
 		maintenanceDone: make(chan struct{}), directDone: make(chan struct{}), relayChanged: make(chan struct{}, 1),
 		failedDials: make(map[peer.ID]time.Time), punchSlots: make(chan struct{}, punchParallel),
@@ -106,12 +136,14 @@ func Start(ctx context.Context, config Config) (*Node, error) {
 		n.observability.services[service.Name] = new(atomic.Int64)
 	}
 	n.observability.statusRate = rate.NewLimiter(32, 64)
-	h.SetStreamHandler(tcpProtocol, func(s network.Stream) { n.handle(s, tcpProtocol) })
-	h.SetStreamHandler(serviceProtocol, func(s network.Stream) { n.handle(s, serviceProtocol) })
-	h.SetStreamHandler(statusProtocol, func(s network.Stream) { n.handle(s, statusProtocol) })
-	h.SetStreamHandler(udpProtocol, func(s network.Stream) { n.handle(s, udpProtocol) })
-	h.SetStreamHandler(fwdProtocol, n.forwardStream)
-	h.SetStreamHandler(fwdInProtocol, n.forwardInbound)
+	if !outbound {
+		h.SetStreamHandler(tcpProtocol, func(s network.Stream) { n.handle(s, tcpProtocol) })
+		h.SetStreamHandler(serviceProtocol, func(s network.Stream) { n.handle(s, serviceProtocol) })
+		h.SetStreamHandler(statusProtocol, func(s network.Stream) { n.handle(s, statusProtocol) })
+		h.SetStreamHandler(udpProtocol, func(s network.Stream) { n.handle(s, udpProtocol) })
+		h.SetStreamHandler(fwdProtocol, n.forwardStream)
+		h.SetStreamHandler(fwdInProtocol, n.forwardInbound)
+	}
 	go n.maintain()
 	go n.maintainDirect()
 	return n, nil
@@ -148,7 +180,26 @@ func (n *Node) Close() error {
 	n.cancel()
 	<-n.maintenanceDone
 	<-n.directDone
-	return n.host.Close()
+	err := n.host.Close()
+	n.keyLock.Close()
+	return err
+}
+
+// lockIdentity takes an exclusive lock on the identity key file, so two
+// gomesh processes on this host never run with the same key.
+func lockIdentity(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if err := unix.Flock(int(f.Fd()), unix.LOCK_EX|unix.LOCK_NB); err != nil {
+		f.Close()
+		if errors.Is(err, unix.EWOULDBLOCK) {
+			return nil, fmt.Errorf("identity key %s is in use by another gomesh process on this host (a running daemon?)", path)
+		}
+		return nil, fmt.Errorf("lock identity key %s: %w", path, err)
+	}
+	return f, nil
 }
 
 func (n *Node) Refresh(ctx context.Context) error {

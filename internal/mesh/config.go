@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -118,8 +119,15 @@ func (p *protocols) UnmarshalYAML(n *yaml.Node) error {
 	return nil
 }
 
+// LoadConfig reads a local config. The config path and the file paths in
+// it may start with ~/ (see homePath): a command line from BORG_RSH and
+// the like reaches gomesh without a shell to expand it.
 func LoadConfig(path string) (Config, error) {
 	var config Config
+	path, err := homePath(path)
+	if err != nil {
+		return config, err
+	}
 	f, err := os.Open(path)
 	if err != nil {
 		return config, err
@@ -134,12 +142,53 @@ func LoadConfig(path string) (Config, error) {
 	if err := d.Decode(&extra); !errors.Is(err, io.EOF) {
 		return config, errors.New("expected one local YAML document")
 	}
+	if err := config.expandPaths(); err != nil {
+		return config, err
+	}
 	return config, config.validate()
 }
 
+// expandPaths applies homePath to the file paths of the config. A registry
+// source that is a URL is left alone.
+func (c *Config) expandPaths() error {
+	paths := []*string{&c.Node.PrivateKey, &c.Registry.Cache, &c.Control.Socket}
+	if !strings.Contains(c.Registry.Source, "://") {
+		paths = append(paths, &c.Registry.Source)
+	}
+	for i := range c.Listeners {
+		paths = append(paths, &c.Listeners[i].Auth.CredentialsFile)
+	}
+	for _, path := range paths {
+		expanded, err := homePath(*path)
+		if err != nil {
+			return err
+		}
+		*path = expanded
+	}
+	return nil
+}
+
+// homePath replaces a leading "~/" (or a lone "~") in path with the home
+// directory of the user running gomesh ($HOME). ~user is not supported.
+func homePath(path string) (string, error) {
+	if path != "~" && !strings.HasPrefix(path, "~/") {
+		if strings.HasPrefix(path, "~") {
+			return "", fmt.Errorf("path %q: only ~/ (this user's home) is supported", path)
+		}
+		return path, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return "", fmt.Errorf("path %q: %w", path, err)
+	}
+	return filepath.Join(home, strings.TrimPrefix(path, "~")), nil
+}
+
 func (c *Config) validate() error {
-	if c.Node.Alias == "" || c.Node.PrivateKey == "" || c.Control.Socket == "" {
-		return errors.New("node.alias, node.private_key and control.socket are required")
+	// control.socket is checked by ServeControl: a config used only with
+	// dial/rsh --nodaemon needs none.
+	if c.Node.Alias == "" || c.Node.PrivateKey == "" {
+		return errors.New("node.alias and node.private_key are required")
 	}
 	switch hops := &c.Forwarding.MaxRelayHops; {
 	case *hops == 0:

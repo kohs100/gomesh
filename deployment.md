@@ -83,10 +83,10 @@
 - 로그는 user journal (`journalctl --user -u gomesh`).
 - 로컬 구성 예시 (`~/.config/gomesh/config.yaml`, 경로 부분만)
   ```yaml
-  node: {alias: lab-01, private_key: /var/lib/gomesh/.config/gomesh/identity.key}
+  node: {alias: lab-01, private_key: ~/.config/gomesh/identity.key}
   registry:
     source: https://example.com/registry.yaml
-    cache: /var/lib/gomesh/.config/gomesh/registry.cache.yaml
+    cache: ~/.config/gomesh/registry.cache.yaml
   control: {socket: /var/lib/gomesh/control.sock, group: gomesh}
   ```
 
@@ -130,4 +130,4 @@
 - gomesh 관리계정 단계의 스크립트 (바이너리 설치, keygen, 구성 배치, 서비스 등록)
 - DNS 연동: `.mesh`를 데몬의 DNS listener로 보내는 설정 (예: systemd-resolved `DNS=127.0.0.1:1053`, `Domains=~mesh`)
 - CLI 바이너리와 데몬 바이너리 분리 (Installation의 알려진 위험)
-- DSM 등 user systemd가 없는 플랫폼의 절차
+- DSM 등 user systemd가 없는 플랫폼의 절차 (borg 클라이언트만 필요하면 root 설치 없이 `gomesh rsh --nodaemon <config>`로 충분함. README 참고)

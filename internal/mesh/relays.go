@@ -61,7 +61,7 @@ func (n *Node) maintain() {
 	}()
 	for n.ctx.Err() == nil {
 		r := n.registry.Snapshot()
-		selfRelay := r.IsRelay(n.host.ID())
+		selfRelay := r.IsRelay(n.host.ID()) && !n.outbound
 		switch {
 		case selfRelay && service == nil:
 			var err error

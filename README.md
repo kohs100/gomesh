@@ -24,7 +24,7 @@ GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -o gomesh-arm64 ./cmd/gomesh
 노드마다 키를 만들고, 출력되는 peer ID를 registry에 적음.
 
 ```sh
-gomesh keygen /etc/gomesh/identity.key
+gomesh keygen ~/.config/gomesh/identity.key
 # 12D3KooW...
 ```
 
@@ -73,16 +73,17 @@ relay_policy:                     # fwd에 쓸 수 있는 릴레이를 class별 
 ### 3. 로컬 구성 (노드마다)
 
 ```yaml
+# 파일 경로의 ~/는 gomesh를 실행하는 유저의 홈 ($HOME)
 node:
   alias: lab-01
-  private_key: /etc/gomesh/identity.key
+  private_key: ~/.config/gomesh/identity.key
 
 registry:
   source: https://example.com/registry.yaml
-  cache: /var/lib/gomesh/registry.cache.yaml
+  cache: ~/.config/gomesh/registry.cache.yaml
 
 control:
-  socket: /var/lib/gomesh/control.sock   # CLI ↔ 데몬 통로. 모드 0660
+  socket: /var/lib/gomesh/control.sock   # CLI ↔ 데몬 통로. 모드 0660. CLI의 기본 경로라서 다르게 두면 CLI에 GOMESH_CONTROL_SOCKET 필요
   group: gomesh                      # 소켓 소유 그룹. 생략하면 gomesh
 
 cli:
@@ -99,7 +100,7 @@ listeners:
   - name: shared-socks
     type: socks5
     listen: '0.0.0.0:1081'           # loopback이 아니면 인증 필수
-    auth: {type: userpass, credentials_file: /etc/gomesh/users}   # user:password 줄 단위, 모드 0600
+    auth: {type: userpass, credentials_file: ~/.config/gomesh/users}   # user:password 줄 단위, 모드 0600
     policy: {bandwidth: 10Mbps, max_sessions: 32}                 # allow_fwd 없음 → direct만
   - name: garage-rpc
     type: tcp
@@ -147,7 +148,7 @@ relay_service:                       # 릴레이 노드에서만 의미 있음
 ### 4. 실행
 
 ```sh
-gomesh serve /etc/gomesh/config.yaml
+gomesh serve ~/.config/gomesh/config.yaml
 ```
 
 - `SIGHUP` 또는 1분 주기로 registry를 다시 읽음. 노드가 삭제되거나 peer ID가 바뀌면 그 peer가 낀 세션(중계 중인 것 포함)을 즉시 끊음
@@ -230,6 +231,16 @@ export BORG_REPO="ssh://home-01/backup/repo"
 ```
 
 control socket 경로는 `GOMESH_CONTROL_SOCKET` 환경 변수로 바꿀 수 있음 (기본 `/var/lib/gomesh/control.sock`).
+
+데몬 없이 쓰려면 `--nodaemon <config.yaml>`. 경로의 `~/`는 gomesh가 직접 풀기 때문에 셸을 거치지 않는 `BORG_RSH` 안에서도 됨: CLI 프로세스 안에서 노드를 띄워 세션 하나만 열고 끝냄 (DSM처럼 데몬을 두기 어려운 호스트의 borg용).
+
+```sh
+export BORG_RSH="gomesh rsh --nodaemon ~/.config/gomesh/config.yaml --service borg"
+```
+
+- 이 노드는 나가는 세션만 엶. 들어오는 세션, fwd 중계, 릴레이 서비스는 하지 않으므로 구성의 `inbound`, `services`, `listeners`는 무시됨. `control.socket`도 필요 없음
+- 같은 키로 이 호스트에서 다른 gomesh(데몬 포함)가 떠 있으면 실패함 (키 파일 잠금). 다른 호스트와 같은 키를 쓰는 건 검사하지 않으니 키는 호스트마다 따로 둘 것
+- 세션을 열기 전에 릴레이 연결과 직접 연결 시도(dial, DCUtR, fwd 경유 펀칭)를 기다렸다가 가장 좋은 경로로 엶. 열린 세션은 경로를 바꾸지 않으므로, borg 세션이 fwd로 시작해 끝까지 fwd로 가는 일을 피하려는 것. 그래서 NAT 뒤 목적지면 시작에 수 초에서 수십 초 걸림
 
 | 종료 코드 | 의미 |
 |---|---|

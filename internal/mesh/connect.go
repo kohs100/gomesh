@@ -156,28 +156,31 @@ func (n *Node) startUpgrade(id peer.ID, justFailed bool) {
 	if !justFailed && !n.directRetryDue(id) {
 		return
 	}
-	n.upgrades.DoChan(string(id), func() (any, error) {
-		if n.bestDirect(id) != nil {
-			return nil, nil
+	n.upgrades.DoChan(string(id), func() (any, error) { return nil, n.upgrade(id, justFailed) })
+}
+
+// upgrade is startUpgrade's work, run synchronously.
+func (n *Node) upgrade(id peer.ID, justFailed bool) error {
+	if n.bestDirect(id) != nil {
+		return nil
+	}
+	snapshot := n.registry.Snapshot()
+	if !justFailed {
+		if conn, _ := n.tryDirect(id); conn != nil {
+			n.recordDirect(id, true, snapshot)
+			return nil
 		}
-		snapshot := n.registry.Snapshot()
-		if !justFailed {
-			if conn, _ := n.tryDirect(id); conn != nil {
-				n.recordDirect(id, true, snapshot)
-				return nil, nil
-			}
-		}
-		ctx, cancel := context.WithTimeout(n.ctx, upgradeTimeout)
-		defer cancel()
-		err := n.fwdPunch(ctx, id)
-		if err == nil {
-			n.observability.fwdPunchSuccess.Add(1)
-		} else {
-			n.observability.fwdPunchFailure.Add(1)
-		}
-		n.recordDirect(id, err == nil, snapshot)
-		return nil, err
-	})
+	}
+	ctx, cancel := context.WithTimeout(n.ctx, upgradeTimeout)
+	defer cancel()
+	err := n.fwdPunch(ctx, id)
+	if err == nil {
+		n.observability.fwdPunchSuccess.Add(1)
+	} else {
+		n.observability.fwdPunchFailure.Add(1)
+	}
+	n.recordDirect(id, err == nil, snapshot)
+	return err
 }
 
 func (n *Node) punch(id peer.ID) (network.Conn, error) {
