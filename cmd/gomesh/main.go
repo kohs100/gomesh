@@ -15,7 +15,7 @@ import (
 	"gomesh/internal/mesh"
 )
 
-const defaultSocket = "/run/gomesh/control.sock"
+const defaultSocket = "/var/lib/gomesh/control.sock"
 
 func run(ctx context.Context, args []string) error {
 	socket := os.Getenv("GOMESH_CONTROL_SOCKET")

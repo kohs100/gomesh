@@ -5,7 +5,7 @@
 
 ## 0. 범위와 원칙
 - 지원 플랫폼: **Linux amd64/arm64 우선** (Synology DSM 7.1, 커널 4.4 포함 동작 확인). macOS, Windows 클라이언트는 후순위
-- 오버레이 목적지는 메시 노드의 localhost 서비스뿐. 인터넷 exit 기능은 v1 범위 밖
+- 오버레이 목적지는 메시 노드의 localhost 서비스. 메시 밖 주소는 **exit 서비스를 연 노드를 지정한 `socks5-remote` listener로만** 나감 (2.2). TUN 기본 경로를 메시로 돌리는 L3 exit은 범위 밖
 - **registry는 최소한의 정보만** 담음. 노드가 스스로 정할 수 있거나 런타임에 알 수 있는 것은 넣지 않음 (릴레이 제한값, 버전 정보 등)
 - **앞질러 만드는 기능은 넣지 않음.** 가장 단순한 형태로 시작하고, 필요가 확인되면 확장함. timeout 같은 튜닝 값은 v1에서 설정 항목이 아니라 코드 상수로 둠
 - go-libp2p v0.52.0 기준 (PoC에서 확인한 동작에 의존하는 부분이 있으므로 버전 고정)
@@ -33,7 +33,7 @@ network:
 nodes:
   lab-01:
     peer_id: '<actual peer ID>'
-    ipv6: 'fd00:1234:5678::1'
+    ipv6: 'fd00:1234:5678::10'
     tags: [lab, storage, unmetered, udpwall]
   home-01:
     peer_id: '<actual peer ID>'
@@ -141,7 +141,7 @@ registry:
   cache: /var/lib/gomesh/registry.cache.yaml
 
 control:
-  socket: /run/gomesh/control.sock   # CLI ↔ 데몬 관리 통로 (dial/rsh 세션 요청, status 등). 모드 0660
+  socket: /var/lib/gomesh/control.sock   # CLI ↔ 데몬 관리 통로 (dial/rsh 세션 요청, status 등). 모드 0660
   group: gomesh                      # 소켓 소유 그룹. 생략하면 gomesh
 
 cli:
@@ -173,6 +173,11 @@ listeners:
       peer: home-01
       port: 3901
     # policy 생략 → direct만 허용
+  - name: via-oci
+    type: socks5-remote         # 모든 CONNECT를 target 노드의 exit 서비스로 보냄 (2.2)
+    listen: '127.0.0.1:1082'
+    target: {peer: oci, service: internet}
+    policy: {allow_fwd: bulk}
   - name: mesh-dns
     type: dns
     listen: '127.0.0.1:1053'   # 5353은 mDNS와 충돌하므로 쓰지 않음
@@ -190,6 +195,9 @@ inbound:
   - name: borg
     services: [borg]
     from_tags: [lab]
+  - name: exit-for-lab
+    services: [internet]        # exit 서비스는 services 규칙으로만 허용. 같은 포트의 포트 규칙으로는 안 됨
+    from_tags: [lab]
   # status 서비스는 기본으로 registry 멤버 전체에 허용됨. 제한하려면 규칙으로 덮어씀
   # - name: status
   #   services: [status]
@@ -199,6 +207,8 @@ services:
   - name: borg
     type: subprocess
     command: [/usr/bin/borg, serve, --restrict-to-repository, /backup/repo]
+  - name: internet
+    type: exit                 # 이 노드를 출구로 씀. command 없음. 목적지 제한 없음 (2.2)
 
 # 릴레이 노드에서만 의미 있음. 다른 노드는 status 서비스로 조회
 relay_service:
@@ -220,7 +230,10 @@ relay_service:
   - 오버레이 IPv6: `[fd00:1234:5678::2]:3901` → home-01의 localhost:3901
   - alias 도메인: `home-01.mesh:3901` → 동일
 - 목적지 쪽에서 실제로 연결하는 대상은 항상 그 노드의 localhost (`127.0.0.1` / `::1`)
+- **대역의 첫 주소 `<prefix>::`는 예약** (registry 검증에서 거부): 모든 노드의 TUN 인터페이스 주소. root가 프로비저닝할 때는 그 노드의 오버레이 주소를 모르므로 공통 주소를 씀
+  - subnet-router anycast 주소와 겹치지만 문제없음: `/128`로 붙이므로 IPv6 forwarding 호스트에서도 커널이 anycast 항목을 만들지 않고(실측), 이 주소는 호스트 밖으로 나가지 않음 (TUN 패킷은 데몬이 세션으로 바꾸고, 목적지는 자기 localhost로 연결)
 - 그 외 목적지로 SOCKS5 요청이 오면 reply `0x02 (not allowed by ruleset)`
+- **자기 자신이 목적지인 세션**도 지원 (TUN에서 자기 주소로 가는 연결 등): 프로세스 안의 소켓 쌍으로 목적지 쪽 세션 처리를 그대로 탐. 포트 접속은 inbound 규칙 없이 허용(localhost로 어차피 닿음), 서비스는 데몬 유저로 명령을 실행하므로 규칙을 적용
 
 ### 2.2 프론트엔드
 속성(정책)을 달리해서 여러 개를 열 수 있음. 예: 대역폭 제한된 공개 SOCKS5, 제한 없는 localhost SOCKS5, direct만 쓰는 RPC 포워딩.
@@ -242,9 +255,16 @@ relay_service:
      - subprocess stdout EOF → 세션 쓰기 방향 close
      - 세션 reset 또는 revoke → SIGTERM, 유예 후 SIGKILL. 프로세스 그룹 단위로 회수해서 orphan을 남기지 않음
      - subprocess stderr는 서버 로그로 보냄 (세션으로 전달하지 않음)
-2. **SOCKS5**: CONNECT + UDP ASSOCIATE. tun2socks와 함께 TUN으로도 사용 가능
+2. **SOCKS5**: CONNECT + UDP ASSOCIATE
    - username/password는 평문이므로, 공개 listener는 신뢰된 네트워크나 별도 암호화 경로로 접근을 제한함. credential 파일은 0600, 인증 실패는 출발 IP별 rate limit
    - **UDP ASSOCIATE** (RFC 1928은 데이터그램마다 목적지를 지정함)
+3. **원격 SOCKS5** (`type: socks5-remote`, `target: {peer, service}`): `ssh -D`와 같은 용도
+   - CONNECT의 목적지(이름 또는 IP)를 해석하지 않고 그대로 target 노드의 **exit 서비스**로 보냄. 이름 해석은 출구 노드가 함 (socks5h 방식, DNS가 로컬로 새지 않음). `.mesh` 이름도 그대로 넘어감
+   - 출구 노드(`services`에 `type: exit`)는 받은 host:port로 **자기 네트워크에서** TCP 연결. **목적지 제한 없음**: 출구 노드의 localhost, 사설망, 클라우드 메타데이터 주소까지 닿음 (tailscale exit node와 같은 신뢰 모델). 그래서 접근 제어는 inbound `services` 규칙 하나로만 함
+     - 포트 규칙은 exit 요청을 허용하지 않음 (요청에 포트가 있어도). 자기 자신에 대한 포트 무조건 허용(2.1)도 exit에는 적용 안 됨
+     - 출구 노드의 IP로 나가므로 남용 시 책임은 그 노드 소유자에게 있음. 허용 대상을 좁게 둘 것
+   - 오류: 거부·서비스 없음 → reply `0x02`, 연결 거부 → `0x05`, 이름 해석·도달 실패 → `0x04`
+   - TCP CONNECT만 지원. UDP ASSOCIATE는 `0x07`(command not supported). 인증 규칙은 socks5와 같음 (loopback이 아니면 인증 필수)
 
      ```
      SOCKS5 UDP association
@@ -262,7 +282,14 @@ relay_service:
      - association 수, association당 스트림 수에 상한과 idle timeout
      - v1 제약: 신뢰성 있는 스트림 위로 UDP를 보내므로 원래 UDP의 손실·순서 특성이 보존되지 않음. 재전송과 head-of-line blocking이 생길 수 있음
 3. **TCP 포워딩** (`type: tcp`, 고정 target)
-4. **DNS** (`type: dns`): `.mesh` 전용 권한 응답 서버 (TUN 사용 시 이름 해석용)
+4. **TUN** (`type: tun`, `device: <이름>`): 오버레이 주소로 가는 호스트 전체의 TCP/UDP 트래픽
+   - 장치는 root가 프로비저닝함: 영속 TUN을 **데몬 유저 소유**로 만들고(`ip tuntap add ... user gomesh`), 주소 `<prefix>::/128`, 라우트 `<prefix>::/64`. 데몬은 capability 없이 붙고, 다른 유저는 처리기를 붙일 수 없음. 사용 자체는 호스트 전체 (tailscale과 같음)
+   - 데몬 안의 사용자 공간 TCP/IP 스택(tun2socks core, gVisor)이 종단함. TCP 연결 하나, UDP 흐름(출발 주소·포트 ↔ 목적지 주소·포트) 하나가 각각 세션 하나. 정책·대역폭·세션 수 제한은 다른 listener와 같음
+   - UDP 흐름에는 목적지 포트에서 온 데이터그램만 돌려줌 (connected socket 의미)
+   - TCP는 스택이 handshake를 먼저 끝냄. 세션을 열 수 없으면 연결 직후 reset
+   - 기동 시 장치에 registry 대역의 `::`가 없으면 실패 (다른 대역으로 프로비저닝한 장치를 잡아냄). 노드당 하나
+   - gVisor 스택을 직접 쓰는 방식(세션이 열린 뒤 handshake를 끝내 연결 거부를 그대로 전달 등)은 필요하면 검토
+5. **DNS** (`type: dns`): `.mesh` 전용 권한 응답 서버 (TUN 사용 시 이름 해석용)
    - 등록된 alias의 AAAA → 오버레이 IPv6. 등록된 alias의 다른 타입 → NODATA
    - `.mesh` 아래 미등록 이름 → NXDOMAIN
    - `.mesh` 밖의 질의 → REFUSED (재귀 질의 없음)
@@ -278,12 +305,12 @@ relay_service:
 |---|---|---|
 | `/gomesh/tcp/1` | 클라이언트 → 목적지 | 목적지 localhost:port로 TCP 중계 |
 | `/gomesh/udp/1` | 클라이언트 → 목적지 | UDP (목적지 peer 하나에 고정된 스트림) |
-| `/gomesh/service/1` | 클라이언트 → 목적지 | 이름 있는 서비스 (subprocess stdio) |
+| `/gomesh/service/1` | 클라이언트 → 목적지 | 이름 있는 서비스 (subprocess stdio, 또는 exit: 목적지 host:port로 TCP) |
 | `/gomesh/status/1` | 아무 노드 → 아무 노드 | 노드 상태 조회 (6장) |
 | `/gomesh/fwd/1` | 클라이언트/릴레이 → 릴레이 | 애플리케이션 레벨 중계 요청 (5장) |
 | `/gomesh/fwd-in/1` | 릴레이 → 목적지 | 릴레이가 목적지로 전달 |
 
-- 요청 헤더: length-prefixed (uvarint 길이 + 본문). **최대 헤더 크기 4KiB**, 초과 시 reset. 필드: target port 또는 service name
+- 요청 헤더: length-prefixed (uvarint 길이 + 본문). **최대 헤더 크기 4KiB**, 초과 시 reset. 필드: target port 또는 service name. exit 서비스는 service name + `host` + port (host와 port는 함께 있거나 함께 없어야 하고, exit 서비스 여부와 맞지 않으면 `NO_SUCH_SERVICE`)
 - 헤더는 정확한 길이만큼만 읽음 (bufio로 읽고 원본 스트림을 넘기면 버퍼에 먹힌 바이트가 유실됨)
 - fwd 경로에서는 libp2p 프로토콜 협상이 구간마다 따로 일어나므로, **e2e 채널 안의 첫 헤더로 세션 종류(tcp / udp / service / status)를 지정**함
 - UDP 프레임: `[len u16 BE][port u16 BE][payload]`
@@ -291,7 +318,7 @@ relay_service:
   - port는 송신 시 목적지 포트, 수신(응답) 시 출발 포트
   - 잘못된 프레임(길이 초과, 잘린 프레임)이면 스트림 reset
 - 응답 코드
-  - 세션: `OK` / `DENIED`(inbound ACL) / `NO_SUCH_SERVICE` / `CONNECT_REFUSED`
+  - 세션: `OK` / `DENIED`(inbound ACL) / `NO_SUCH_SERVICE` / `CONNECT_REFUSED` / `HOST_UNREACHABLE`(exit: 이름 해석·도달 실패)
   - fwd 경로: `TARGET_NOT_CONNECTED` / `NEXT_HOP_NOT_CONNECTED` / `RELAY_OVERLOADED` / `RELAY_POLICY_DENIED` / `NO_ROUTE` / `HANDSHAKE_TIMEOUT`
   - 중간 릴레이의 경로 설정 결과와 목적지의 세션 admission 결과는 별개. **세션 성공은 목적지의 인증, ACL, 서비스 연결이 끝난 뒤에만 반환**
 - **목적지의 세션 admission 순서** (direct와 fwd 공통)
@@ -299,7 +326,7 @@ relay_service:
   2. (fwd) e2e Noise handshake 완료. `fwd-in`을 보낸 직접 상대가 registry 릴레이인지 확인
   3. (fwd) **인증된 remote peer ID == 헤더의 `src`** 확인
   4. **최신 스냅샷** 기준 registry membership과 inbound ACL 검사 (인증된 peer ID로)
-  5. 세션 색인 등록 (1.3 락 아래) → localhost 연결 또는 subprocess 실행
+  5. 세션 색인 등록 (1.3 락 아래) → localhost 연결, subprocess 실행, 또는 (exit) host:port 연결
 - 스트림 추상화: 단순 `io.ReadWriteCloser`로는 부족함. direct 스트림과 fwd e2e 채널이 같은 의미론을 제공해야 함
   - `Read`, `Write`, `CloseWrite`(half-close), `Close`, `Reset`(abort), `SetDeadline`
   - fwd e2e 채널의 `CloseWrite`는 Noise 출력 flush 후 하위 스트림의 `CloseWrite`로 전달
@@ -338,6 +365,7 @@ relay_service:
   - (2)는 남음: symmetric NAT 노드도 주소를 광고하고, punch가 실패한 뒤 fwd로 넘어감 (시간 손실만)
 - **NAT 뒤 노드의 릴레이 연결 전송 방식**: 관측 주소는 릴레이와 연결한 전송 방식으로만 얻고, 현재 libp2p dial 경로로는 같은 릴레이와 TCP·QUIC 연결을 동시에 유지할 수 없음 (프로토콜 자체의 제약은 아님) [실측 3]
   - 연결 가능한 릴레이가 2개 이상이면 **TCP 릴레이 하나, QUIC 릴레이 하나 이상으로 나눠 붙음** → 두 관측 주소 모두 확보
+  - TCP 릴레이 선택: 이미 TCP로 붙어 있는 릴레이가 있으면 그대로 유지. 없으면 **underlay 규칙상 TCP로 dial할 수 있고** 연결 재시도 대기 중이 아닌 릴레이 중 첫 번째. 규칙으로 막힌 릴레이를 TCP 릴레이로 고르면 실제로 붙는 릴레이가 모두 QUIC이 되어 TCP 관측 주소가 생기지 않고, 경계 너머 펀칭(DCUtR, fwd 경유 모두)이 불가능해짐 (e2e에서 확인)
   - 릴레이가 1개뿐이면 TCP (기관망 노드와의 punch에 TCP가 필수)
 - symmetric NAT 상대: 기관망 노드(stateful 방화벽, 사실상 포트까지 보는 필터링)와는 punch 불가로 간주. symmetric ↔ symmetric도 불가. 이런 쌍은 `allow_fwd` 필요
   - libp2p DCUtR는 포트 예측을 하지 않음

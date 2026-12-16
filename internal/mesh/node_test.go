@@ -41,7 +41,7 @@ func TestDirectSessionsAndControl(t *testing.T) {
 revision: 1
 network: {name: test, ipv6_prefix: 'fd00::/64', domain: mesh}
 nodes:
-  a: {peer_id: %s, ipv6: 'fd00::1'}
+  a: {peer_id: %s, ipv6: 'fd00::10'}
   b: {peer_id: %s, ipv6: 'fd00::2'}
 `, aID, bID)
 	if err := os.WriteFile(source, []byte(data), 0600); err != nil {
@@ -217,7 +217,7 @@ nodes:
 		t.Fatal(err)
 	}
 	updated := strings.Replace(data, "revision: 1", "revision: 2", 1)
-	updated = strings.Replace(updated, fmt.Sprintf("  a: {peer_id: %s, ipv6: 'fd00::1'}\n", aID), "", 1)
+	updated = strings.Replace(updated, fmt.Sprintf("  a: {peer_id: %s, ipv6: 'fd00::10'}\n", aID), "", 1)
 	if err := os.WriteFile(source, []byte(updated), 0600); err != nil {
 		t.Fatal(err)
 	}

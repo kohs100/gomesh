@@ -70,9 +70,23 @@ func bandwidth(value string) (float64, error) {
 	return 0, fmt.Errorf("invalid bandwidth %q", value)
 }
 
+// Service is a named entry point that inbound rules grant by name.
+// Type subprocess runs Command per session. Type exit makes this node an
+// exit: the session names a host and port, which this node dials from its
+// own network, with no destination restriction (internal networks
+// included), like a tailscale exit node.
 type Service struct {
 	Name, Type string
 	Command    []string
+}
+
+func (c Config) service(name string) (Service, bool) {
+	for _, s := range c.Services {
+		if s.Name == name {
+			return s, true
+		}
+	}
+	return Service{}, false
 }
 
 type Rule struct {
@@ -148,7 +162,9 @@ func (c *Config) validate() error {
 	}
 	services := make(map[string]bool)
 	for _, s := range c.Services {
-		if s.Name == "" || s.Name == "status" || services[s.Name] || s.Type != "subprocess" || len(s.Command) == 0 || s.Command[0] == "" {
+		valid := s.Type == "subprocess" && len(s.Command) > 0 && s.Command[0] != "" ||
+			s.Type == "exit" && len(s.Command) == 0
+		if s.Name == "" || s.Name == "status" || services[s.Name] || !valid {
 			return fmt.Errorf("invalid or duplicate service %q", s.Name)
 		}
 		services[s.Name] = true
@@ -181,6 +197,11 @@ func (c *Config) validate() error {
 }
 
 func (c Config) allows(alias string, node registry.Node, req request) bool {
+	if alias == c.Node.Alias && req.Port != 0 && req.Service == "" {
+		// A port on this node is reachable over localhost anyway. Services
+		// still need a rule: they run commands as the daemon's user.
+		return true
+	}
 	for _, r := range c.Inbound {
 		if len(r.FromPeers) == 0 && len(r.FromTags) == 0 {
 			continue
@@ -198,7 +219,8 @@ func (c Config) allows(alias string, node registry.Node, req request) bool {
 		if req.UDP {
 			proto = "udp"
 		}
-		if req.Port != 0 && slices.Contains(r.Proto, proto) &&
+		// An exit request carries a port too, but only a service rule grants it.
+		if req.Service == "" && req.Port != 0 && slices.Contains(r.Proto, proto) &&
 			slices.ContainsFunc(r.ranges, func(p [2]uint16) bool { return p[0] <= req.Port && req.Port <= p[1] }) {
 			return true
 		}

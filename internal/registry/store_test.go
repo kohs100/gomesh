@@ -32,7 +32,7 @@ func TestRevisionAndRevoke(t *testing.T) {
 revision: %d
 network: {name: test, ipv6_prefix: 'fd00::/64', domain: mesh}
 nodes:
-  local: {peer_id: %s, ipv6: 'fd00::1'}
+  local: {peer_id: %s, ipv6: 'fd00::10'}
 `, revision, local)
 		if includeRemote {
 			data += fmt.Sprintf("  remote: {peer_id: %s, ipv6: 'fd00::2'}\n", remote)

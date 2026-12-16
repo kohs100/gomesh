@@ -129,6 +129,7 @@ func run(hosts hostsFile, out string, keep bool) int {
 	r.run("bulk/nat", func() (string, error) { return s.testBulk("nat") })
 	r.run("socks-connect", s.testSocksConnect)
 	r.run("tcp-listener", s.testTCPListener)
+	r.run("exit/nat", s.testExit)
 	r.run("dns", s.testDNS)
 	r.run("socks-udp", s.testSocksUDP)
 	r.run("udp-ipv6-loopback", s.testUDPIPv6Loopback)

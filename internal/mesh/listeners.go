@@ -15,10 +15,12 @@ import (
 
 type Listener struct {
 	Name, Type, Listen string
+	Device             string // type tun: a TUN device provisioned for this user
 	Policy             ListenerPolicy
 	Target             struct {
-		Peer string
-		Port uint16
+		Peer    string
+		Port    uint16
+		Service string // type socks5-remote: the target's exit service
 	}
 	Auth struct {
 		Type            string
@@ -34,25 +36,39 @@ type ListenerPolicy struct {
 
 func validateListeners(config []Listener) error {
 	names := make(map[string]bool)
+	tuns := 0
 	for _, l := range config {
 		if l.Name == "" || names[l.Name] || l.Policy.MaxSessions < 0 {
 			return fmt.Errorf("invalid listener %q", l.Name)
 		}
 		names[l.Name] = true
+		if _, err := bandwidth(l.Policy.Bandwidth); err != nil {
+			return err
+		}
+		if l.Type == "tun" {
+			tuns++
+			if l.Device == "" || len(l.Device) >= 16 || l.Listen != "" || tuns > 1 {
+				return fmt.Errorf("listener %q: a node has at most one tun listener, with a device name (under 16 bytes) and no listen address", l.Name)
+			}
+			continue
+		}
+		if l.Device != "" {
+			return fmt.Errorf("listener %q: device is only for type tun", l.Name)
+		}
 		host, _, err := net.SplitHostPort(l.Listen)
 		if err != nil {
 			return fmt.Errorf("listener %q: %w", l.Name, err)
 		}
-		if _, err := bandwidth(l.Policy.Bandwidth); err != nil {
-			return err
-		}
 		switch l.Type {
 		case "tcp":
-			if l.Target.Peer == "" || l.Target.Port == 0 {
-				return fmt.Errorf("listener %q requires a target", l.Name)
+			if l.Target.Peer == "" || l.Target.Port == 0 || l.Target.Service != "" {
+				return fmt.Errorf("listener %q requires a target peer and port", l.Name)
 			}
 		case "dns":
-		case "socks5":
+		case "socks5", "socks5-remote":
+			if (l.Type == "socks5-remote") != (l.Target.Peer != "" && l.Target.Service != "") || l.Target.Port != 0 {
+				return fmt.Errorf("listener %q: target.peer and target.service are for type socks5-remote, which requires both", l.Name)
+			}
 			ip, _ := netip.ParseAddr(host)
 			if l.Auth.Type == "" && !ip.IsLoopback() && host != "localhost" {
 				return fmt.Errorf("non-loopback SOCKS listener %q requires authentication", l.Name)
@@ -134,6 +150,9 @@ func (n *Node) serveListener(ctx context.Context, config Listener) error {
 	if config.Policy.MaxSessions > 0 {
 		f.slots = make(chan struct{}, config.Policy.MaxSessions)
 	}
+	if config.Type == "tun" {
+		return n.serveTUN(ctx, config, &f)
+	}
 	if config.Auth.Type != "" {
 		auth, err := loadSocksAuth(config.Auth.CredentialsFile)
 		if err != nil {
@@ -162,8 +181,8 @@ func (n *Node) serveListener(ctx context.Context, config Listener) error {
 			defer conn.Close()
 			stop := context.AfterFunc(ctx, func() { conn.Close() })
 			defer stop()
-			if config.Type == "socks5" {
-				n.serveSOCKS(ctx, conn, config.Policy, &f)
+			if config.Type == "socks5" || config.Type == "socks5-remote" {
+				n.serveSOCKS(ctx, conn, config, &f)
 				return
 			}
 			release, ok := f.acquire()
@@ -208,7 +227,7 @@ func (p paced) Write(b []byte) (int, error) {
 	return sent, nil
 }
 
-func (f *frontend) pipe(ctx context.Context, conn *net.TCPConn, stream sessionStream) {
+func (f *frontend) pipe(ctx context.Context, conn duplex, stream sessionStream) {
 	defer stream.Close()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()

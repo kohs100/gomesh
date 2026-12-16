@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/libp2p/go-libp2p/core/network"
@@ -97,8 +98,11 @@ func (n *Node) fwdPunch(ctx context.Context, id peer.ID) error {
 			return ctx.Err()
 		case <-time.After(rtt / 2):
 		}
-		lastErr = n.simultaneousConnect(ctx, id, parsePunchAddrs(reply.Addrs), false)
-		if n.waitDirect(ctx, id, time.Second) {
+		addrs := parsePunchAddrs(reply.Addrs)
+		lastErr = n.simultaneousConnect(ctx, id, addrs, false)
+		ok := n.waitDirect(ctx, id, time.Second)
+		log.Printf("fwd punch to %s: rtt %v, their addrs %v, ok %v, dial: %v", id, rtt.Round(time.Millisecond), addrs, ok, lastErr)
+		if ok {
 			return nil
 		}
 	}
@@ -129,7 +133,9 @@ func (n *Node) servePunch(s sessionStream, id peer.ID) {
 		if readHeader(s, &sync) != nil || sync.Type != "sync" {
 			return
 		}
-		n.simultaneousConnect(n.ctx, id, parsePunchAddrs(msg.Addrs), true)
+		addrs := parsePunchAddrs(msg.Addrs)
+		err := n.simultaneousConnect(n.ctx, id, addrs, true)
+		log.Printf("fwd punch from %s: their addrs %v, dial: %v", id, addrs, err)
 		if n.bestDirect(id) != nil {
 			return
 		}

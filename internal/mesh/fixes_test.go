@@ -113,3 +113,22 @@ func TestMaxRelayHopsDefaultAndRange(t *testing.T) {
 		}
 	}
 }
+
+func TestTUNListenerValidation(t *testing.T) {
+	cases := []struct {
+		listeners []Listener
+		ok        bool
+	}{
+		{[]Listener{{Name: "t", Type: "tun", Device: "gomesh0"}}, true},
+		{[]Listener{{Name: "t", Type: "tun"}}, false},
+		{[]Listener{{Name: "t", Type: "tun", Device: "gomesh0", Listen: "127.0.0.1:1"}}, false},
+		{[]Listener{{Name: "t", Type: "tun", Device: "a-name-that-is-too-long"}}, false},
+		{[]Listener{{Name: "t", Type: "tun", Device: "a"}, {Name: "u", Type: "tun", Device: "b"}}, false},
+		{[]Listener{{Name: "s", Type: "socks5", Listen: "127.0.0.1:1", Device: "gomesh0"}}, false},
+	}
+	for i, c := range cases {
+		if err := validateListeners(c.listeners); (err == nil) != c.ok {
+			t.Errorf("case %d: %v", i, err)
+		}
+	}
+}

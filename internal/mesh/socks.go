@@ -220,7 +220,9 @@ func socksReply(w io.Writer, code byte, address netip.AddrPort) error {
 	return err
 }
 
-func (n *Node) serveSOCKS(ctx context.Context, conn *net.TCPConn, policy ListenerPolicy, f *frontend) {
+func (n *Node) serveSOCKS(ctx context.Context, conn *net.TCPConn, config Listener, f *frontend) {
+	policy := config.Policy
+	remote := config.Type == "socks5-remote"
 	conn.SetDeadline(time.Now().Add(frontendHandshake))
 	if !negotiateSOCKS(conn, f.auth) {
 		return
@@ -234,7 +236,7 @@ func (n *Node) serveSOCKS(ctx context.Context, conn *net.TCPConn, policy Listene
 		socksReply(conn, 8, netip.AddrPort{})
 		return
 	}
-	if cmd[1] == socksAssociate {
+	if cmd[1] == socksAssociate && !remote {
 		n.associateUDP(ctx, conn, f, policy, host, port)
 		return
 	}
@@ -242,8 +244,18 @@ func (n *Node) serveSOCKS(ctx context.Context, conn *net.TCPConn, policy Listene
 		socksReply(conn, 7, netip.AddrPort{})
 		return
 	}
-	alias, ok := n.registry.Snapshot().Resolve(host)
-	if !ok || port == 0 {
+	// socks5 reaches mesh nodes; socks5-remote hands any host to the
+	// target's exit service, which resolves and dials it (like socks5h).
+	alias, req := config.Target.Peer, request{Service: config.Target.Service, Host: host, Port: port}
+	if !remote {
+		var ok bool
+		alias, ok = n.registry.Snapshot().Resolve(host)
+		req = request{Port: port}
+		if !ok {
+			port = 0
+		}
+	}
+	if port == 0 || host == "" {
 		socksReply(conn, 2, netip.AddrPort{})
 		return
 	}
@@ -254,15 +266,15 @@ func (n *Node) serveSOCKS(ctx context.Context, conn *net.TCPConn, policy Listene
 		return
 	}
 	defer release()
-	stream, done, err := n.openSession(ctx, alias, request{Port: port}, policy.AllowFwd)
+	stream, done, err := n.openSession(ctx, alias, req, policy.AllowFwd)
 	if err != nil {
 		code := byte(4)
 		var status sessionError
 		if errors.As(err, &status) {
-			if status == deniedCode {
+			switch status {
+			case deniedCode, noServiceCode:
 				code = 2
-			}
-			if status == refusedCode {
+			case refusedCode:
 				code = 5
 			}
 		}

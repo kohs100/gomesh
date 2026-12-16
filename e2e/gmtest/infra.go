@@ -25,6 +25,8 @@ import (
 //	relay-far           (outside relay, unreachable from inside; refuses relay-a)
 //	nat                 (behind NAT; refuses relay-a and relay-b)
 //	ghost               (registered, never started → path failure)
+//	tun                 (this host, in a pasta network namespace during the
+//	                     TUN test only: the daemon's own tun listener)
 //
 // The relay mesh is partial on purpose (relay-a ✕ relay-far), so paths come
 // from the relay walk:
@@ -84,6 +86,7 @@ const (
 	socksAuth   = "127.0.0.1:41080"
 	socksDirect = "127.0.0.1:41081"
 	tcpToLab    = "127.0.0.1:41082"
+	exitViaNat  = "127.0.0.1:41083" // socks5-remote → nat's exit service
 	dnsAddr     = "127.0.0.1:41053"
 	socksEdge   = "127.0.0.1:41180"
 	socksUser   = "e2e"
@@ -98,7 +101,8 @@ type node struct {
 	tags      []string
 	endpoints []string
 	relay     bool
-	run       bool
+	run       bool // started with the mesh
+	ns        bool // started by a test inside a network namespace
 	peerID    string
 	group     string
 }
@@ -109,7 +113,7 @@ func endpointsFor(ip string, port int) []string {
 
 func topology(h hostsFile) []*node {
 	return []*node{
-		{alias: "local", arch: "amd64", ipv6: "fd00:e2e::1", tags: []string{"lab", "udpwall"}, run: true},
+		{alias: "local", arch: "amd64", ipv6: "fd00:e2e::a", tags: []string{"lab", "udpwall"}, run: true},
 		{alias: "edge", arch: "amd64", ipv6: "fd00:e2e::2", tags: []string{"lab", "udpwall", "a-only"}, run: true},
 		{alias: "lab", host: h.Lab.SSH, arch: h.Lab.Arch, ipv6: "fd00:e2e::3", tags: []string{"lab", "udpwall"}, endpoints: endpointsFor(h.Lab.IP, labPort), run: true},
 		{alias: "relay-a", host: h.RelayA.SSH, arch: h.RelayA.Arch, ipv6: "fd00:e2e::5", tags: []string{"public"}, endpoints: endpointsFor(h.RelayA.IP, relayPort), relay: true, run: true},
@@ -117,6 +121,7 @@ func topology(h hostsFile) []*node {
 		{alias: "relay-far", host: h.RelayFar.SSH, arch: h.RelayFar.Arch, ipv6: "fd00:e2e::7", tags: []string{"public", "avoid-a"}, endpoints: endpointsFor(h.RelayFar.IP, relayPort), relay: true, run: true},
 		{alias: "nat", host: h.NAT.SSH, arch: h.NAT.Arch, ipv6: "fd00:e2e::8", tags: []string{"home", "avoid-ab"}, run: true},
 		{alias: "ghost", ipv6: "fd00:e2e::9", tags: []string{"lab"}},
+		{alias: "tun", arch: "amd64", ipv6: "fd00:e2e::b", tags: []string{"lab", "udpwall"}, ns: true},
 	}
 }
 
@@ -216,10 +221,11 @@ cli: {policy: {allow_fwd: bulk}}
 inbound:
   - {name: tcp, proto: tcp, ports: ['%d'], from_tags: [lab]}
   - {name: udp, proto: udp, ports: ['%d-%d'], from_tags: [lab]}
-  - {name: svc, services: [echo, absent], from_tags: [lab]}
+  - {name: svc, services: [echo, absent, internet], from_tags: [lab]}
 services:
   - {name: echo, type: subprocess, command: [cat]}
   - {name: secret, type: subprocess, command: [cat]}
+  - {name: internet, type: exit}
 `, n.alias, n.alias, n.alias, n.alias, n.group, portTCPEcho, portUDPEcho, portUDP6)
 	switch n.alias {
 	case "local":
@@ -227,10 +233,13 @@ services:
   - {name: socks-auth, type: socks5, listen: '%s', auth: {type: userpass, credentials_file: users}, policy: {allow_fwd: bulk}}
   - {name: socks-direct, type: socks5, listen: '%s'}
   - {name: tcp-lab, type: tcp, listen: '%s', target: {peer: lab, port: %d}}
+  - {name: via-nat, type: socks5-remote, listen: '%s', target: {peer: nat, service: internet}, policy: {allow_fwd: bulk}}
   - {name: dns, type: dns, listen: '%s'}
-`, socksAuth, socksDirect, tcpToLab, portTCPEcho, dnsAddr)
+`, socksAuth, socksDirect, tcpToLab, portTCPEcho, exitViaNat, dnsAddr)
 	case "edge":
 		fmt.Fprintf(&b, "listeners:\n  - {name: socks, type: socks5, listen: '%s', policy: {allow_fwd: bulk}}\n", socksEdge)
+	case "tun":
+		fmt.Fprintf(&b, "listeners:\n  - {name: tun, type: tun, device: %s, policy: {allow_fwd: bulk}}\n", tunDevice)
 	}
 	return b.String()
 }
@@ -303,9 +312,6 @@ func (s *suite) prepare(ctx context.Context) error {
 	if err := s.build(ctx); err != nil {
 		return err
 	}
-	if err := s.buildTun2socks(ctx); err != nil {
-		return err
-	}
 	for _, n := range s.nodes {
 		output, err := s.gomesh("keygen", n.alias+".key").Output()
 		if err != nil {
@@ -323,6 +329,9 @@ func (s *suite) prepare(ctx context.Context) error {
 	}
 	for _, n := range s.nodes {
 		n.group = groups[n.host]
+		if n.ns {
+			n.group = "root" // our own group, as mapped inside the user namespace
+		}
 	}
 	if err := os.WriteFile(filepath.Join(s.out, "registry.yaml"), []byte(s.registry(1)), 0600); err != nil {
 		return err
@@ -331,7 +340,7 @@ func (s *suite) prepare(ctx context.Context) error {
 		return err
 	}
 	for _, n := range s.nodes {
-		if n.run {
+		if n.run || n.ns {
 			if err := os.WriteFile(filepath.Join(s.out, n.alias+".yaml"), []byte(s.config(n)), 0600); err != nil {
 				return err
 			}

@@ -21,6 +21,9 @@ type request struct {
 	UDP     bool   `json:"udp,omitempty"`
 	Port    uint16 `json:"port,omitempty"`
 	Service string `json:"service,omitempty"`
+	// Host is the destination of an exit service session (with Port): a
+	// name or IP that the exit node resolves and dials itself.
+	Host string `json:"host,omitempty"`
 }
 
 type response struct {
@@ -32,6 +35,8 @@ const (
 	deniedCode    = "DENIED"
 	noServiceCode = "NO_SUCH_SERVICE"
 	refusedCode   = "CONNECT_REFUSED"
+	// unreachableCode: an exit node could not resolve or reach the host.
+	unreachableCode = "HOST_UNREACHABLE"
 )
 
 type byteReader struct{ io.Reader }

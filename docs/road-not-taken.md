@@ -21,7 +21,8 @@
 | 경계 너머 QUIC을 저대역폭(control) 세션에만 허용 | libp2p는 상대당 연결 하나에 세션을 얹으므로, QUIC 연결이 잡히면 이후 bulk 세션도 그 위로 올라감 | spec §4.3 |
 | 경계 너머 대상은 처음부터 fwd 필요로 간주 | TCP DCUtR가 실측에서 25/25 성공해서 불필요 | measurements 실측 3 |
 | 세션 migration (DCUtR 성공 후 진행 중 세션을 direct로 이전) | 복잡도 대비 이득이 작음. 세션은 수립된 경로에 고정 | spec §4.2 |
-| 인터넷 exit 기능 (SOCKS로 메시 밖 주소 접속) | exit 노드 지정, 목적지 ACL, 과금 등 범위가 크게 늘어남. v1 범위 밖 | spec §0 |
+| TUN 기본 경로를 메시로 돌리는 L3 exit | 데몬 자신의 연결이 TUN으로 빨려 드는 라우팅 루프(fwmark는 CAP_NET_ADMIN 필요), IPv4 TUN, DNS 처리까지 범위가 커짐. 원격 SOCKS(`socks5-remote` + exit 서비스)로 대신함 | spec §0, §2.2 |
+| exit 서비스의 목적지 ACL (사설망·loopback·메타데이터 주소 기본 거부, 포트 제한) | tailscale exit node처럼 출구 노드의 내부망 접근까지 허용하는 쪽으로 결정. 접근 제어는 inbound `services` 규칙으로 누가 쓰는지만 판단 | spec §2.2 |
 | DNS 프론트엔드 대신 `/etc/hosts` 생성 | 핫 리로드가 반영되지 않음. DNS 구현 비용이 작아서 DNS로 감 | spec §2.2 |
 | 탐색 bootstrap 규칙 (릴레이로 가는 경로는 탐색하지 않고 연결된 아무 릴레이를 거쳐 1단) | 릴레이끼리 일부 연결이 끊기면 2단 이상 떨어진 릴레이에 닿지 못함. 트리워킹은 이미 발견한 경로로만 질의해서 재귀가 생기지 않으므로 특별 규칙이 필요 없음 | spec §6.2 |
 | 모든 릴레이에 병렬 status 질의 | 직접 닿지 않는 릴레이는 경로를 맞혀 봐야 함 (위 bootstrap). 트리워킹으로 대체 | spec §6.2 |

@@ -101,6 +101,11 @@ func Parse(data []byte) (*Registry, error) {
 		if node.IPv6.Is4In6() || !prefix.Contains(node.IPv6) {
 			return nil, fmt.Errorf("node %q IPv6 must belong to %s", alias, prefix)
 		}
+		if node.IPv6 == prefix.Masked().Addr() {
+			// <prefix>:: is every node's TUN interface address (the local
+			// end of the overlay, never seen outside the host).
+			return nil, fmt.Errorf("node %q IPv6 %s is reserved (the first address of %s, used by every TUN device)", alias, node.IPv6, prefix)
+		}
 		if previous, ok := addresses[node.IPv6]; ok {
 			return nil, fmt.Errorf("nodes %q and %q share an IPv6 address", previous, alias)
 		}
@@ -223,6 +228,9 @@ func (r *Registry) Aliases() []string {
 }
 
 func (r *Registry) Domain() string { return r.doc.Network.Domain }
+
+// Prefix is the overlay prefix; its first address (::) is every node's TUN address.
+func (r *Registry) Prefix() netip.Prefix { return r.doc.Network.Prefix.Masked() }
 
 func (r *Registry) Resolve(host string) (string, bool) {
 	if addr, err := netip.ParseAddr(host); err == nil {

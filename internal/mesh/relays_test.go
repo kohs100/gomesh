@@ -57,7 +57,7 @@ network: {name: test, ipv6_prefix: 'fd00::/64', domain: mesh}
 nodes:
   relay:
     peer_id: %s
-    ipv6: 'fd00::1'
+    ipv6: 'fd00::10'
     endpoints: [/ip4/127.0.0.1/tcp/%d]
     relay: {enabled: true}
   caller: {peer_id: %s, ipv6: 'fd00::2'}

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"gomesh/internal/identity"
@@ -193,7 +194,13 @@ func (n *Node) openSession(ctx context.Context, alias string, req request, class
 	var stream sessionStream
 	var release func()
 	var err error
-	if class != "" && n.bestDirect(id) == nil && n.directFailed(id) {
+	if id == n.host.ID() {
+		stream, err = n.openSelf(proto)
+		if err != nil {
+			return nil, nil, err
+		}
+		release = func() {}
+	} else if class != "" && n.bestDirect(id) == nil && n.directFailed(id) {
 		// A direct attempt already failed: don't make every session wait for
 		// another one. Go straight to fwd and retry direct in the background.
 		n.startUpgrade(id, false)
@@ -249,7 +256,7 @@ func (n *Node) openSession(ctx context.Context, alias string, req request, class
 	}
 	success = true
 	switch s := stream.(type) {
-	case network.Stream:
+	case network.Stream, selfStream:
 		n.observability.routes[0].Add(1)
 	case encryptedStream:
 		n.observability.routes[s.relays].Add(1)
@@ -325,8 +332,9 @@ func (n *Node) handle(s network.Stream, proto protocol.ID) {
 func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path []peer.ID, deadline time.Time) {
 	var req request
 	if err := readHeader(s, &req); err != nil ||
-		(proto == tcpProtocol && (req.Port == 0 || req.Service != "")) ||
-		(proto == serviceProtocol && (req.Port != 0 || req.Service == "" || req.UDP)) ||
+		(proto == tcpProtocol && (req.Port == 0 || req.Service != "" || req.Host != "")) ||
+		(proto == serviceProtocol && (req.Service == "" || req.UDP || (req.Host == "") != (req.Port == 0))) ||
+		(proto != serviceProtocol && req.Host != "") ||
 		(proto == statusProtocol && (req.Port != 0 || req.Service != "status" || req.UDP)) ||
 		(proto == udpProtocol && (req.Port != 0 || req.Service != "" || !req.UDP)) ||
 		(proto == tcpProtocol && req.UDP) {
@@ -376,22 +384,24 @@ func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path
 		}
 		stop()
 	} else {
-		var command []string
-		for _, service := range n.config.Services {
-			if service.Name == req.Service {
-				command = service.Command
-				break
-			}
-		}
-		if command == nil {
+		service, found := n.config.service(req.Service)
+		if !found || (service.Type == "exit") != (req.Host != "") {
 			writeHeader(s, response{noServiceCode})
 			return
 		}
-		backend, err = startProcess(ctx, command, os.Stderr)
+		if service.Type == "exit" {
+			backend, err = dialExit(ctx, deadline, req.Host, req.Port)
+		} else {
+			backend, err = startProcess(ctx, service.Command, os.Stderr)
+		}
 	}
 	if err != nil {
 		log.Printf("backend for %s: %v", id, err)
-		writeHeader(s, response{refusedCode})
+		code := refusedCode
+		if req.Host != "" && !errors.Is(err, syscall.ECONNREFUSED) {
+			code = unreachableCode
+		}
+		writeHeader(s, response{code})
 		return
 	}
 	defer backend.Close()
@@ -408,4 +418,18 @@ func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path
 		return
 	}
 	bridge(s, backend, func() { cancel(); s.Reset(); backend.Close() })
+}
+
+// dialExit connects an exit service session to host:port from this node's
+// own network, resolving names here. There is no destination restriction:
+// whoever an inbound rule grants the service reaches what this node reaches.
+func dialExit(ctx context.Context, deadline time.Time, host string, port uint16) (duplex, error) {
+	ctx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+	var dialer net.Dialer
+	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
+	if err != nil {
+		return nil, err
+	}
+	return conn.(*net.TCPConn), nil
 }

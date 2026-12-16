@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"gomesh/internal/registry"
+	"gomesh/internal/underlay"
 
 	"github.com/libp2p/go-libp2p/core/network"
 	"github.com/libp2p/go-libp2p/core/peer"
@@ -74,7 +75,7 @@ func (n *Node) maintain() {
 		}
 
 		ids := r.Relays()
-		tcpRelay := preferTCPRelay(r, ids, n.host.ID(), selfRelay)
+		tcpRelay := n.tcpRelay(r, ids, selfRelay, states)
 		for id := range states {
 			if !r.IsRelay(id) {
 				n.host.ConnManager().Unprotect(id, relayProtection)
@@ -111,19 +112,42 @@ func (n *Node) maintain() {
 	}
 }
 
-func preferTCPRelay(r *registry.Registry, ids []peer.ID, self peer.ID, selfRelay bool) peer.ID {
+// tcpRelay picks the relay this node keeps over TCP while the others
+// prefer QUIC, so a node behind NAT learns an observed address for each
+// transport (punching across the institutional boundary needs the TCP
+// one). A relay already connected over TCP keeps the role; otherwise the
+// first relay whose TCP endpoint the underlay rules let this node dial and
+// that is not backing off after failed connection attempts.
+func (n *Node) tcpRelay(r *registry.Registry, ids []peer.ID, selfRelay bool, states map[peer.ID]*relayState) peer.ID {
 	if selfRelay {
 		return ""
 	}
+	gate := underlay.Gater{Store: n.registry, Alias: n.config.Node.Alias}
+	var candidates []peer.ID
 	for _, id := range ids {
-		if id == self {
+		if id == n.host.ID() {
 			continue
+		}
+		for _, c := range n.host.Network().ConnsToPeer(id) {
+			if !c.IsClosed() && isDirect(c) && hasProtocol(c.RemoteMultiaddr(), ma.P_TCP) {
+				return id
+			}
 		}
 		alias, _ := r.Alias(id)
 		node, _ := r.Node(alias)
-		if slices.ContainsFunc(endpoints(node), func(addr ma.Multiaddr) bool { return hasProtocol(addr, ma.P_TCP) }) {
+		if slices.ContainsFunc(endpoints(node), func(addr ma.Multiaddr) bool {
+			return hasProtocol(addr, ma.P_TCP) && gate.InterceptAddrDial(id, addr)
+		}) {
+			candidates = append(candidates, id)
+		}
+	}
+	for _, id := range candidates {
+		if state := states[id]; state == nil || !time.Now().Before(state.connection.next) {
 			return id
 		}
+	}
+	if len(candidates) > 0 {
+		return candidates[0]
 	}
 	return ""
 }

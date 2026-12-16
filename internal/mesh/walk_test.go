@@ -43,7 +43,7 @@ func TestRelayWalkPartialMesh(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("version: 1\nrevision: 1\nnetwork: {name: t, ipv6_prefix: 'fd00::/64', domain: mesh}\nnodes:\n")
 	for i, name := range []string{"self", "r1", "r2", "r3", "r4", "target"} {
-		fmt.Fprintf(&b, "  %s: {peer_id: %s, ipv6: 'fd00::%d'", name, ids[name], i+1)
+		fmt.Fprintf(&b, "  %s: {peer_id: %s, ipv6: 'fd00::%d'", name, ids[name], i+2)
 		if strings.HasPrefix(name, "r") {
 			b.WriteString(", relay: {enabled: true}")
 		}
@@ -153,7 +153,7 @@ func TestThreeRelayForwardAndPunch(t *testing.T) {
 	var b strings.Builder
 	b.WriteString("version: 1\nrevision: 1\nnetwork: {name: t, ipv6_prefix: 'fd00::/64', domain: mesh}\nnodes:\n")
 	for i, name := range names {
-		fmt.Fprintf(&b, "  %s:\n    peer_id: %s\n    ipv6: 'fd00::%d'\n", name, ids[name], i+1)
+		fmt.Fprintf(&b, "  %s:\n    peer_id: %s\n    ipv6: 'fd00::%d'\n", name, ids[name], i+2)
 		if strings.HasPrefix(name, "r") {
 			l, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 			if err != nil {

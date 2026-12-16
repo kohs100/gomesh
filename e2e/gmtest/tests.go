@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"os/exec"
@@ -160,8 +161,15 @@ func (s *suite) testStatusAll() (string, error) {
 	if !slices.Equal(got, want) {
 		return "", fmt.Errorf("nodes %v, want %v (failures %v)", got, want, result.Failures)
 	}
-	if _, ok := result.Failures["ghost"]; !ok || len(result.Failures) != 1 {
-		return "", fmt.Errorf("failures %v, want only ghost", result.Failures)
+	var down []string
+	for _, n := range s.nodes {
+		if !n.run {
+			down = append(down, n.alias)
+		}
+	}
+	slices.Sort(down)
+	if failed := slices.Sorted(maps.Keys(result.Failures)); !slices.Equal(failed, down) {
+		return "", fmt.Errorf("failures %v, want %v (not running)", result.Failures, down)
 	}
 	if bytes.Contains(out, []byte(`"alias"`)) {
 		return "", fmt.Errorf("status still reports an alias field")
@@ -253,6 +261,30 @@ func (s *suite) testSocksConnect() (string, error) {
 		lines = append(lines, fmt.Sprintf("%s %v", host, took.Round(time.Millisecond)))
 	}
 	return strings.Join(lines, "; "), nil
+}
+
+// testExit sends CONNECTs through nat's exit service. The exit dials from
+// nat's own network, so "localhost" is nat's echo helper (no inbound port
+// rule applies), and names are resolved on nat.
+func (s *suite) testExit() (string, error) {
+	conn, err := socksConnect(exitViaNat, "localhost", portTCPEcho, socksOptions{})
+	if err != nil {
+		return "", fmt.Errorf("localhost via nat: %w", err)
+	}
+	took, err := echoCheck(conn, 256<<10)
+	conn.Close()
+	if err != nil {
+		return "", err
+	}
+	_, err = socksConnect(exitViaNat, "absent.invalid", 80, socksOptions{})
+	if err != socksError(4) {
+		return "", fmt.Errorf("unresolvable name: %v, want SOCKS reply 4", err)
+	}
+	_, err = socksConnect(exitViaNat, "127.0.0.1", portDenied, socksOptions{})
+	if err != socksError(5) {
+		return "", fmt.Errorf("closed port: %v, want SOCKS reply 5", err)
+	}
+	return fmt.Sprintf("nat's localhost echo 256 KiB in %v; absent.invalid → 4, closed port → 5", took.Round(time.Millisecond)), nil
 }
 
 func (s *suite) testTCPListener() (string, error) {

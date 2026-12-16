@@ -5,7 +5,7 @@ go-libp2p 기반의 소규모 프라이빗 메시 네트워크. 각 노드의 lo
 - 노드끼리는 가능하면 **직접 연결** (direct dial, 안 되면 릴레이를 통한 DCUtR hole punching, 공통 릴레이가 없으면 fwd 경로를 통한 hole punching)
 - 직접 연결이 안 되는 쌍은 정책으로 허용한 경우에만 **애플리케이션 레벨 중계**(`/gomesh/fwd`, 릴레이 수는 보내는 쪽 설정, 기본 최대 3개)로 연결. 출발지와 목적지가 e2e Noise로 서로 인증하므로 릴레이는 페이로드를 볼 수 없음
 - 노드 목록과 신뢰는 중앙에서 배포하는 **registry** 한 파일로 관리. registry에 없는 peer와는 연결 자체를 맺지 않음
-- 오버레이 목적지는 메시 노드의 localhost뿐. 인터넷 exit 기능은 없음
+- 오버레이 목적지는 메시 노드의 localhost. 메시 밖으로는 exit 서비스를 연 노드를 지정한 `socks5-remote` listener로 나감 (`ssh -D`와 같은 용도)
 
 지원 플랫폼은 Linux amd64/arm64 (Synology DSM 7.1, 커널 4.4 포함).
 
@@ -35,12 +35,12 @@ version: 1
 revision: 1                       # 올릴 때마다 증가. 낮거나 같은 revision의 다른 내용은 거부함
 network:
   name: private-mesh
-  ipv6_prefix: 'fd00:1234::/64'   # 노드 오버레이 주소 대역
+  ipv6_prefix: 'fd00:1234::/64'   # 노드 오버레이 주소 대역. ::는 예약 (모든 노드의 TUN 주소)
   domain: mesh                    # <alias>.mesh 로 접근
 nodes:
   lab-01:
     peer_id: '12D3KooW...'
-    ipv6: 'fd00:1234::1'
+    ipv6: 'fd00:1234::10'
     tags: [lab, udpwall]
   home-01:
     peer_id: '12D3KooW...'
@@ -82,7 +82,7 @@ registry:
   cache: /var/lib/gomesh/registry.cache.yaml
 
 control:
-  socket: /run/gomesh/control.sock   # CLI ↔ 데몬 통로. 모드 0660
+  socket: /var/lib/gomesh/control.sock   # CLI ↔ 데몬 통로. 모드 0660
   group: gomesh                      # 소켓 소유 그룹. 생략하면 gomesh
 
 cli:
@@ -105,6 +105,15 @@ listeners:
     type: tcp
     listen: '127.0.0.1:3901'
     target: {peer: home-01, port: 3901}
+  - name: via-oci
+    type: socks5-remote              # CONNECT 목적지를 해석 없이 oci의 exit 서비스로 넘김 (이름 해석도 oci에서)
+    listen: '127.0.0.1:1082'
+    target: {peer: oci, service: internet}
+    policy: {allow_fwd: bulk}        # TCP CONNECT만 지원
+  - name: tun
+    type: tun
+    device: gomesh0                  # root가 이 데몬 유저 소유로 만들어 둔 TUN 장치 (deploy/install-root.sh)
+    policy: {allow_fwd: bulk}
   - name: mesh-dns
     type: dns
     listen: '127.0.0.1:1053'
@@ -117,11 +126,16 @@ inbound:                             # 들어오는 세션 허용 규칙. 기본
   - name: borg
     services: [borg]
     from_tags: [lab]
+  - name: exit
+    services: [internet]             # exit은 services 규칙으로만 허용됨
+    from_tags: [lab]
 
 services:
   - name: borg
     type: subprocess
     command: [/usr/bin/borg, serve, --restrict-to-repository, /backup/repo]
+  - name: internet
+    type: exit                       # 이 노드를 출구로 씀. 목적지 제한 없음: 이 노드의 localhost·사설망까지 닿음
 
 relay_service:                       # 릴레이 노드에서만 의미 있음
   limits:
@@ -146,7 +160,7 @@ gomesh serve /etc/gomesh/config.yaml
 - 목적지 쪽에서는 항상 `127.0.0.1`을 먼저, 안 되면 `::1`로 연결함
 
 ### SOCKS5
-CONNECT와 UDP ASSOCIATE를 지원함. tun2socks와 함께 TUN으로도 쓸 수 있음.
+CONNECT와 UDP ASSOCIATE를 지원함.
 
 ```sh
 curl --socks5-hostname 127.0.0.1:1080 http://home-01.mesh:8080/
@@ -155,6 +169,16 @@ curl --socks5-hostname 127.0.0.1:1080 http://home-01.mesh:8080/
 - UDP ASSOCIATE는 목적지 peer별로 스트림을 하나씩 만들어 재사용함. 데이터그램마다 목적지 포트에 inbound ACL을 적용함
 - UDP는 신뢰성 있는 스트림 위로 보내므로 손실·순서 특성이 보존되지 않음 (재전송, head-of-line blocking 가능)
 - 인증 실패는 출발 IP별로 rate limit함 (IPv6는 /64 단위)
+
+### TUN (`type: tun`)
+오버레이 주소로 가는 일반 TCP/UDP 트래픽을 그대로 받음 (tailscale처럼 호스트 전체에서 사용).
+
+- root가 영속 TUN 장치를 데몬 유저 소유로 만들고 `<prefix>::/128` 주소와 오버레이 `/64` 라우트를 붙여 둠 (`deploy/install-root.sh`). 데몬은 capability 없이 그 장치에 붙음
+- 데몬 안의 사용자 공간 TCP/IP 스택(tun2socks의 core, gVisor)이 TCP 연결과 UDP 흐름을 하나씩 세션으로 바꿈. 정책·대역폭·세션 수 제한은 다른 listener와 같음
+- 기동 시 장치에 registry 대역의 `::`가 없으면 실패함 (다른 대역으로 프로비저닝한 장치를 잡아냄)
+- TCP는 스택이 handshake를 먼저 끝내므로, 세션을 열 수 없으면 연결 직후 reset으로 보임
+- 자기 자신의 오버레이 주소로 가는 연결도 됨. 포트 접속은 inbound 규칙 없이 허용하고(어차피 localhost로 닿음), 서비스는 규칙을 적용함
+- 노드당 tun listener는 하나
 
 ### DNS
 `.mesh` 전용 권한 서버. 등록된 alias의 AAAA를 오버레이 주소로 응답하고, 미등록 이름은 NXDOMAIN, `.mesh` 밖의 질의는 REFUSED.
@@ -173,7 +197,7 @@ export BORG_RSH="gomesh rsh --service borg"  # ssh 호환 형태
 export BORG_REPO="ssh://home-01/backup/repo"
 ```
 
-control socket 경로는 `GOMESH_CONTROL_SOCKET` 환경 변수로 바꿀 수 있음 (기본 `/run/gomesh/control.sock`).
+control socket 경로는 `GOMESH_CONTROL_SOCKET` 환경 변수로 바꿀 수 있음 (기본 `/var/lib/gomesh/control.sock`).
 
 | 종료 코드 | 의미 |
 |---|---|
@@ -241,8 +265,8 @@ go run ./e2e/gmtest stop                     # -keep으로 남긴 메시 정리 
 - 릴레이 메시를 일부러 끊어 둠 (`relay_a` ✕ `relay_far`). 그래서 `local → nat`은 처음엔 릴레이 2개(그 뒤 fwd 경유 펀칭으로 direct), `edge → relay_far`는 2개, `edge → nat`은 3개를 거침
 
 - 각 호스트의 `~/gomesh-e2e`를 지우고 새로 설치함. 테스트 백엔드는 47101–47104 포트(loopback)를 씀
-- 다루는 시나리오: 경로 종류별 세션(direct, DCUtR, fwd 1·2·3단, 2단 떨어진 릴레이 대상), fwd 경유 펀칭, 대용량 전송, SOCKS CONNECT / UDP ASSOCIATE, TCP 포워딩, DNS, TUN 경로(tun2socks), direct 전용 정책, ACL과 종료 코드, 인증 실패 폭주, accept EMFILE 복구, 끊긴 direct 연결에서 fwd로 대체, 수신 전용 UDP 세션의 idle 유지, registry revoke
-- TUN 경로 테스트는 root 없이 돌아감. `pasta`로 만든 네트워크 네임스페이스 안에 `tun0`을 만들고 `fd00:e2e::/64`만 그쪽으로 보냄. 그 안에서 tun2socks(`go install`로 빌드, 이 모듈의 의존성은 아님)가 로컬 노드의 SOCKS5로 넘기고, 일반 TCP/UDP 클라이언트와 DNS 조회가 오버레이 주소로 그대로 동작하는지 확인함. `pasta`가 없으면 건너뜀
+- 다루는 시나리오: 경로 종류별 세션(direct, DCUtR, fwd 1·2·3단, 2단 떨어진 릴레이 대상), fwd 경유 펀칭, 대용량 전송, SOCKS CONNECT / UDP ASSOCIATE, TCP 포워딩, DNS, TUN listener(자기 주소 포함), direct 전용 정책, ACL과 종료 코드, 인증 실패 폭주, accept EMFILE 복구, 끊긴 direct 연결에서 fwd로 대체, 수신 전용 UDP 세션의 idle 유지, registry revoke
+- TUN 경로 테스트는 root 없이 돌아감. `pasta`로 만든 네트워크 네임스페이스 안에서 루트 설치 스크립트와 같은 방식으로 `gomesh0`을 만들고, 그 안에서 `tun` 노드 데몬을 띄워 tun listener로 붙임. 일반 TCP/UDP 클라이언트가 다른 노드와 자기 자신의 오버레이 주소로 그대로 동작하는지, DNS 조회 뒤 접속, ACL 거부를 확인함. `pasta`가 없으면 건너뜀
 - `lab` 호스트에 일시적으로 nftables 테이블(`inet gomesh_e2e`)을 추가하고 테스트가 끝나면 지움
 - 결과는 `e2e/out/report.txt`, 각 호스트 로그는 `e2e/out/logs/`
 
