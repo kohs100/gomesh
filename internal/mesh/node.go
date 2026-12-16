@@ -101,7 +101,7 @@ func start(ctx context.Context, config Config, outbound bool) (n *Node, err erro
 	if err != nil {
 		return nil, err
 	}
-	store, err := registry.Open(ctx, config.Registry.Source, config.Registry.Cache, id)
+	store, err := registry.Open(ctx, config.Registry.Source, config.Registry.Cache, id, registry.WithIdentity(key))
 	if err != nil {
 		return nil, err
 	}

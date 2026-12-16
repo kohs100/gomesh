@@ -85,6 +85,11 @@ relay_policy:
   - TLS 검증을 끄는 옵션은 두지 않음. `http://` source는 거부
   - 파일 source는 로컬 관리자가 배치한 것으로 보고 신뢰
 - **신뢰 모델**: 중앙 배포 서버와 로컬 캐시를 신뢰함. HTTPS는 받아오는 시점의 서버를 인증하고, revision은 이미 본 revision으로의 롤백을 막음. 전역 최신성이나 배포 서버가 침해된 경우의 무결성은 보장하지 않음
+- **봉인된 registry (선택)**: registry에는 공인 엔드포인트와 태그가 들어 있어, 공개 URL에 두기 싫으면 `gomesh seal-registry <registry.yaml> <out>`으로 봉인해 게시할 수 있음
+  - registry에 있는 모든 노드의 ed25519 identity 키를 수신자로 age 암호화 (ssh-ed25519 수신자, X25519로 변환). 노드는 자기 identity 키로 열고, 캐시에는 평문을 저장
+  - 받은 파일이 age 형식이면 열고, 아니면 평문 registry로 처리. 평문 HTTPS registry는 그대로 지원
+  - registry에서 빠진 노드는 다음 revision부터 열지 못함. 공개 파일에서 알 수 있는 것은 수신자 수와 수신자 키의 짧은 지문뿐
+  - 봉인은 게시자를 인증하지 않음 (수신자 공개키는 peer ID에서 누구나 얻음). 게시 권한은 평문과 같이 source에 쓸 수 있는 쪽
 - revision 처리
 
 | 수신한 registry | 처리 |

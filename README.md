@@ -73,6 +73,7 @@ relay_policy:                     # fwd에 쓸 수 있는 릴레이를 class별 
 - alias와 peer ID는 1:1. alias, peer ID, IPv6 중 하나라도 겹치면 registry를 거부함
 - 노드는 자기 항목을 키의 peer ID로 찾으므로 로컬 구성에 alias를 적지 않음. registry에서 alias를 바꾸면 노드가 따라감. 자기 오버레이 주소가 바뀐 revision은 재시작 전까지 거부함
 - source는 로컬 파일 또는 `https://` URL (`http://`는 거부). 마지막으로 검증된 registry를 캐시에 저장하고, source에 닿지 않으면 캐시로 기동함
+- 공개 URL에 내용(공인 주소, 태그)을 드러내기 싫으면 `gomesh seal-registry registry.yaml registry.sealed`로 봉인해 게시: registry의 모든 노드 identity 키로 age 암호화되어 그 노드들만 열 수 있음. 노드는 봉인 여부를 알아서 처리하므로 설정할 것은 없음
 
 ### 3. 로컬 구성 (노드마다)
 

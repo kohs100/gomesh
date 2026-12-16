@@ -16,6 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/libp2p/go-libp2p/core/crypto"
 	"github.com/libp2p/go-libp2p/core/peer"
 )
 
@@ -36,6 +37,7 @@ type FetchStatus struct {
 type Store struct {
 	source, cache string
 	self          peer.ID
+	key           crypto.PrivKey // opens sealed registries; nil: plaintext only
 	client        *http.Client
 	current       atomic.Pointer[Registry]
 	refreshMu     sync.Mutex
@@ -44,9 +46,17 @@ type Store struct {
 	sessions      map[*Session]struct{}
 }
 
+// Option configures Open.
+type Option func(*Store)
+
+// WithIdentity lets the store open registries sealed to this node (see
+// Seal) with its identity key.
+func WithIdentity(key crypto.PrivKey) Option { return func(s *Store) { s.key = key } }
+
 // Open loads the registry for the node whose peer ID is self. The node
-// finds its own entry by peer ID; its local config names no alias.
-func Open(ctx context.Context, source, cache string, self peer.ID) (*Store, error) {
+// finds its own entry by peer ID; its local config names no alias. The
+// cache always holds the plaintext registry.
+func Open(ctx context.Context, source, cache string, self peer.ID, options ...Option) (*Store, error) {
 	if source == "" || cache == "" {
 		return nil, errors.New("registry source and cache are required")
 	}
@@ -72,6 +82,9 @@ func Open(ctx context.Context, source, cache string, self peer.ID) (*Store, erro
 				return nil
 			},
 		},
+	}
+	for _, option := range options {
+		option(s)
 	}
 	cached, cacheErr := readFile(cache)
 	if cacheErr == nil {
@@ -175,6 +188,9 @@ func (s *Store) refresh(ctx context.Context, closePeer func(peer.ID) error, star
 	defer s.refreshMu.Unlock()
 	data, err := s.fetch(ctx)
 	if err != nil {
+		return err
+	}
+	if data, err = unseal(data, s.key); err != nil {
 		return err
 	}
 	next, err := Parse(data)

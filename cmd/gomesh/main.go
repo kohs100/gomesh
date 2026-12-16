@@ -13,6 +13,7 @@ import (
 
 	"gomesh/internal/identity"
 	"gomesh/internal/mesh"
+	"gomesh/internal/registry"
 )
 
 const defaultSocket = "/var/lib/gomesh/control.sock"
@@ -36,6 +37,11 @@ func run(ctx context.Context, args []string) error {
 		}
 		fmt.Println(id)
 		return nil
+	case "seal-registry":
+		if len(args) != 3 {
+			return usage()
+		}
+		return sealRegistry(args[1], args[2])
 	case "serve":
 		if len(args) != 2 {
 			return usage()
@@ -68,7 +74,21 @@ func run(ctx context.Context, args []string) error {
 }
 
 func usage() error {
-	return errors.New("usage: gomesh keygen <key-file> | serve <config.yaml> | status [<alias>|--all] | dial [--nodaemon <config.yaml>] <peer> <service> | rsh [--nodaemon <config.yaml>] --service <service> <host>")
+	return errors.New("usage: gomesh keygen <key-file> | seal-registry <registry.yaml> <out> | serve <config.yaml> | status [<alias>|--all] | dial [--nodaemon <config.yaml>] <peer> <service> | rsh [--nodaemon <config.yaml>] --service <service> <host>")
+}
+
+// sealRegistry writes the registry encrypted to every node it lists; the
+// output may be published anywhere, and only those nodes can read it.
+func sealRegistry(in, out string) error {
+	data, err := os.ReadFile(in)
+	if err != nil {
+		return err
+	}
+	sealed, err := registry.Seal(data)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(out, sealed, 0o644)
 }
 
 // dial connects stdin/stdout to a service: through the daemon's control
