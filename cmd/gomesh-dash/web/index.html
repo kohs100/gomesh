@@ -1,0 +1,38 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gomesh</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="viz-root">
+<header>
+  <div class="brand">gomesh <span id="network" class="muted"></span></div>
+  <div id="meta" class="muted"></div>
+  <div class="live"><span id="livedot" class="dot"></span><span id="livetext" class="muted">connecting</span></div>
+</header>
+<main>
+  <section id="tiles" class="tiles"></section>
+  <section id="alerts" class="card" hidden>
+    <h2>Alerts</h2>
+    <ul id="alertlist" class="alerts"></ul>
+  </section>
+  <section class="card">
+    <div class="cardhead">
+      <h2>Topology</h2>
+      <div id="topolegend" class="legend"></div>
+    </div>
+    <div class="topowrap"><svg id="topology" role="img" aria-label="Connections between mesh nodes"></svg></div>
+    <p class="muted small">Edges are the connections each node reports in its status. The connection list of every node is in its detail view below.</p>
+  </section>
+  <section class="card">
+    <h2>Nodes</h2>
+    <div class="tablewrap"><table id="nodes" class="nodes"></table></div>
+  </section>
+  <section id="detail" class="card" hidden></section>
+</main>
+<div id="tooltip" class="tooltip" hidden></div>
+<script src="app.js"></script>
+</body>
+</html>

@@ -290,6 +290,24 @@ gomesh registry --json   # 같은 내용을 JSON으로 (revision, source, 마지
   - md RAID 배열 상태 (degraded, 재구성 진행률)
   - ZFS 풀 (1분마다 `zpool list` / `zpool status`): health, 용량, 단편화, scrub·resilver 상태, 장치별 상태와 에러 수, 데이터 에러 요약
 
+### 웹 대시보드 (`gomesh-dash`)
+
+별도 바이너리. 데몬의 control socket만 읽고(registry, `status --all`, `metrics --all`) identity나 registry source가 필요 없음. 그래서 보이는 범위는 그 데몬의 권한 그대로이고, 노드별 metrics 규칙이 계속 판단함. UI를 고쳐도 메시 데몬을 재시작하지 않음.
+
+```sh
+go build -o gomesh-dash ./cmd/gomesh-dash
+gomesh-dash                                    # http://127.0.0.1:8090/ , 15초마다 갱신
+gomesh-dash -listen unix:/run/gomesh-dash.sock # control socket처럼 0660, 같은 그룹. ssh -L 8090:/run/gomesh-dash.sock
+gomesh-dash -expect-down dsm                   # --nodaemon 호스트는 응답이 없어도 경보하지 않음
+```
+
+- 실행 계정은 control socket 그룹(`gomesh`) 멤버여야 함
+- **오버레이 주소에 열지 않음**: 그 포트에 닿는 누구나 모든 노드의 metrics를 보게 되어 metrics 규칙이 무의미해짐. 보는 기기에서 직접 띄우거나 `ssh -L`로 붙음
+- 기본은 localhost만. Host 헤더가 localhost 계열이 아니면 거부함(DNS rebinding 방어). 다른 이름으로 붙어야 하면 `-allow-host`
+- 화면: 요약, 경보(디스크 80/90%, ZFS·md 이상, 응답 없는 노드, registry revision 뒤처짐, 버전 차이, 릴레이 세션 한도), 연결 토폴로지, 노드 표(CPU 1시간 추이), 노드 상세(파일시스템, md, ZFS 장치 트리, NIC, 디스크 I/O, 연결, reservation, 서비스, 경유 세션)
+- 이력은 메모리에만 1시간치(CPU, 메모리). 재시작하면 사라짐
+- `/?once`는 스트리밍 없이 한 번만 그림(인쇄, 스크린샷), `/?node=<alias>`는 그 노드 상세를 엶. API: `/api/snapshot`, `/api/events`(SSE)
+
 ## 경로 선택
 
 세션마다 수립 시점에 경로를 정하고, 세션은 그 경로에 고정됨.
@@ -344,6 +362,7 @@ go run ./e2e/gmtest stop                     # -keep으로 남긴 메시 정리 
 
 ## 문서
 - [docs/spec.md](docs/spec.md): 설계와 결정 사항 (보안·신뢰 모델, 세션 프로토콜, 경로 선택, fwd, 탐색)
+- [docs/control.md](docs/control.md): control socket 프로토콜 (CLI, 대시보드 같은 로컬 도구용)
 - [docs/measurements.md](docs/measurements.md): 설계 근거가 된 PoC 실측 (연결 선택, DCUtR, fwd 처리량, NAT 유휴 만료). 측정 도구는 `poc/`
 - [docs/road-not-taken.md](docs/road-not-taken.md): 검토했지만 채택하지 않았거나 미룬 선택지와 그 이유
 
