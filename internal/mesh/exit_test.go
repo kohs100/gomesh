@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
@@ -130,8 +131,14 @@ func TestSocksRemoteThroughExit(t *testing.T) {
 	closed.Close()
 
 	bConfig := makeConfig("b", bKey)
-	bConfig.Services = []Service{{Name: "internet", Type: "exit"}, {Name: "echo", Type: "subprocess", Command: []string{"/bin/cat"}}}
-	bConfig.Inbound = []Rule{{Services: []string{"internet", "echo"}, FromPeers: []string{"a"}}}
+	// Tests have no internet: "internet" may reach b's loopback; "strict"
+	// keeps the default (internet only).
+	bConfig.Services = []Service{
+		{Name: "internet", Type: "exit", AllowLocal: true},
+		{Name: "strict", Type: "exit"},
+		{Name: "echo", Type: "subprocess", Command: []string{"/bin/cat"}},
+	}
+	bConfig.Inbound = []Rule{{Services: []string{"internet", "strict", "echo"}, FromPeers: []string{"a"}}}
 	b, err := Start(ctx, bConfig)
 	if err != nil {
 		t.Fatal(err)
@@ -186,10 +193,86 @@ func TestSocksRemoteThroughExit(t *testing.T) {
 		}
 		conn.Close()
 	}
+	// By default an exit refuses this host and private networks, after
+	// resolving names, and the mesh overlay always.
+	for _, host := range []string{"localhost", "127.0.0.1", "10.1.2.3", "fd00::2", "169.254.169.254"} {
+		if _, _, err := a.openSession(ctx, "b", request{Service: "strict", Host: host, Port: echoPort}, "", false); err == nil || err.Error() != deniedCode {
+			t.Errorf("strict exit to %s: %v, want %s", host, err, deniedCode)
+		}
+	}
 	// The exit service needs a destination; a subprocess service takes none.
 	for _, req := range []request{{Service: "internet"}, {Service: "echo", Host: "localhost", Port: echoPort}} {
 		if _, _, err := a.openSession(ctx, "b", req, "", true); err == nil || err.Error() != noServiceCode {
 			t.Errorf("%+v: %v, want %s", req, err, noServiceCode)
+		}
+	}
+}
+
+func TestExitCheck(t *testing.T) {
+	n := startSolo(t, context.Background(), nil) // overlay fd00::/64
+	open := Service{Type: "exit", AllowLocal: true, AllowPrivate: true}
+	for _, c := range []struct {
+		addr                string
+		strict, local, priv bool // allowed by default, with allow_local, with allow_private
+	}{
+		{"1.1.1.1", true, true, true},
+		{"2606:4700::1111", true, true, true},
+		{"127.0.0.1", false, true, false},
+		{"::1", false, true, false},
+		{"0.0.0.0", false, true, false},
+		{"::", false, true, false},
+		{"169.254.169.254", false, true, false},
+		{"fe80::1", false, true, false},
+		{"::ffff:127.0.0.1", false, true, false},
+		{"10.0.0.39", false, false, true},
+		{"172.16.5.5", false, false, true},
+		{"192.168.1.200", false, false, true},
+		{"100.64.7.7", false, false, true},
+		{"fd81:114:514::2:1", false, false, true},
+		{"64:ff9b::10.0.0.1", false, false, true},
+		{"64:ff9b::1.1.1.1", true, true, true},
+		{"fd00::2", false, false, false}, // the overlay, even with both
+		{"224.0.0.1", false, false, false},
+		{"255.255.255.255", false, false, false},
+	} {
+		addr := netip.MustParseAddr(c.addr)
+		for name, s := range map[string]struct {
+			service Service
+			want    bool
+		}{
+			"default":       {Service{Type: "exit"}, c.strict},
+			"allow_local":   {Service{Type: "exit", AllowLocal: true}, c.local},
+			"allow_private": {Service{Type: "exit", AllowPrivate: true}, c.priv},
+		} {
+			if got := n.exitCheck(s.service, addr) == nil; got != s.want {
+				t.Errorf("%s %s: allowed=%v, want %v", name, c.addr, got, s.want)
+			}
+		}
+		if c.addr == "fd00::2" && n.exitCheck(open, addr) == nil {
+			t.Error("overlay reachable with allow_local and allow_private")
+		}
+	}
+}
+
+// An address assigned on this host counts as local whatever its range:
+// connecting to it reaches services bound to all addresses.
+func TestExitCheckOwnAddress(t *testing.T) {
+	n := startSolo(t, context.Background(), nil)
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range addrs {
+		prefix, err := netip.ParsePrefix(a.String())
+		if err != nil || prefix.Addr().IsLoopback() {
+			continue
+		}
+		own := prefix.Addr()
+		if n.exitCheck(Service{Type: "exit", AllowPrivate: true}, own) == nil {
+			t.Errorf("own address %s allowed without allow_local", own)
+		}
+		if err := n.exitCheck(Service{Type: "exit", AllowLocal: true}, own); err != nil && own.IsGlobalUnicast() && !own.IsPrivate() {
+			t.Errorf("own address %s refused with allow_local: %v", own, err)
 		}
 	}
 }

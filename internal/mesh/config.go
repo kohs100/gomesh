@@ -80,6 +80,11 @@ func bandwidth(value string) (float64, error) {
 type Service struct {
 	Name, Type string
 	Command    []string
+	// type exit only: also reach this host itself (loopback, its own
+	// addresses, link-local incl. cloud metadata) or the private networks
+	// it sits on. See exitCheck.
+	AllowLocal   bool `yaml:"allow_local"`
+	AllowPrivate bool `yaml:"allow_private"`
 }
 
 func (c Config) service(name string) (Service, bool) {
@@ -215,7 +220,7 @@ func (c *Config) validate() error {
 	}
 	services := make(map[string]bool)
 	for _, s := range c.Services {
-		valid := s.Type == "subprocess" && len(s.Command) > 0 && s.Command[0] != "" ||
+		valid := s.Type == "subprocess" && len(s.Command) > 0 && s.Command[0] != "" && !s.AllowLocal && !s.AllowPrivate ||
 			s.Type == "exit" && len(s.Command) == 0
 		if s.Name == "" || s.Name == "status" || services[s.Name] || !valid {
 			return fmt.Errorf("invalid or duplicate service %q", s.Name)

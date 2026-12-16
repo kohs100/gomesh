@@ -116,7 +116,6 @@ type tunHandler struct {
 	ctx    context.Context
 	policy ListenerPolicy
 	f      *frontend
-	host   hostAddrs
 }
 
 // target maps a destination address to the node that owns it.
@@ -134,7 +133,7 @@ func (h *tunHandler) target(local tcpip.Address) (string, bool) {
 // this node. Only traffic this host originates is taken (frontend.local).
 func (h *tunHandler) fromHost(remote tcpip.Address) bool {
 	src, ok := netip.AddrFromSlice(remote.AsSlice())
-	return ok && h.host.has(src.Unmap())
+	return ok && h.n.ownAddrs.has(src.Unmap())
 }
 
 // HandleTCP is never called: tunLink installs tcp in place of the

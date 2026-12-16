@@ -136,7 +136,9 @@ services:
     type: subprocess
     command: [/usr/bin/borg, serve, --restrict-to-repository, /backup/repo]
   - name: internet
-    type: exit                       # 이 노드를 출구로 씀. 목적지 제한 없음: 이 노드의 localhost·사설망까지 닿음
+    type: exit                       # 이 노드를 출구로 씀. 기본은 인터넷만
+    # allow_local: true              # 이 호스트 자신(루프백, 자기 주소, 링크 로컬·클라우드 메타데이터)도 허용
+    # allow_private: true            # 이 호스트가 속한 사설망(RFC 1918, 100.64/10, ULA)도 허용
 
 relay_service:                       # 릴레이 노드에서만 의미 있음
   limits:
@@ -193,7 +195,11 @@ curl --socks5-hostname 127.0.0.1:1082 https://example.com/   # oci 노드의 IP�
 
 - CONNECT 목적지(이름 또는 IP)를 해석하지 않고 그대로 `target`의 exit 서비스로 넘김. 이름 해석도 출구 노드가 함 (DNS가 로컬로 새지 않음)
 - 출구 노드는 `services`에 `type: exit` 서비스를 두고, `services` inbound 규칙으로만 허용함. 포트 규칙으로는 열리지 않음
-- 출구 노드에서 목적지 제한은 없음: 그 노드의 localhost, 사설망, 클라우드 메타데이터 주소까지 닿음. 허용 대상을 좁게 둘 것
+- 출구 노드는 기본적으로 인터넷으로만 내보냄. 이름은 출구에서 풀고, 실제로 연결하려는 IP마다 검사함
+  - `allow_local: true`면 출구 호스트 자신(루프백, 호스트에 붙은 주소, 링크 로컬. 클라우드 메타데이터 포함)도 허용. 이걸 켜면 exit을 허용받은 peer에게 그 호스트의 모든 TCP 포트를 여는 것과 같음
+  - `allow_private: true`면 출구 호스트가 속한 사설망(RFC 1918, 100.64.0.0/10, IPv6 ULA)도 허용
+  - 메시 오버레이 대역, 멀티캐스트, 브로드캐스트는 항상 거부
+  - 규칙에 걸리면 SOCKS reply `0x02`
 - TCP CONNECT만 지원. UDP ASSOCIATE는 command not supported(`0x07`)로 거부
 - 오류 응답: 거부·서비스 없음 → `0x02`, 연결 거부 → `0x05`, 이름 해석·도달 실패 → `0x04`
 - 인증 규칙은 `socks5`와 같음 (loopback이 아니면 인증 필수)

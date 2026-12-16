@@ -208,7 +208,9 @@ services:
     type: subprocess
     command: [/usr/bin/borg, serve, --restrict-to-repository, /backup/repo]
   - name: internet
-    type: exit                 # 이 노드를 출구로 씀. command 없음. 목적지 제한 없음 (2.2)
+    type: exit                 # 이 노드를 출구로 씀. command 없음. 기본은 인터넷만 (2.2)
+    # allow_local: true        # 이 호스트 자신(루프백, 자기 주소, 링크 로컬·메타데이터)도 허용
+    # allow_private: true      # 이 호스트가 속한 사설망(RFC 1918, CGNAT, ULA)도 허용
 
 # 릴레이 노드에서만 의미 있음. 다른 노드는 status 서비스로 조회
 relay_service:
@@ -265,11 +267,17 @@ relay_service:
    - username/password는 평문이므로, 공개 listener는 신뢰된 네트워크나 별도 암호화 경로로 접근을 제한함. credential 파일은 0600, 인증 실패는 출발 IP별 rate limit
    - **UDP ASSOCIATE** (RFC 1928은 데이터그램마다 목적지를 지정함)
 3. **원격 SOCKS5** (`type: socks5-remote`, `target: {peer, service}`): `ssh -D`와 같은 용도
-   - CONNECT의 목적지(이름 또는 IP)를 해석하지 않고 그대로 target 노드의 **exit 서비스**로 보냄. 이름 해석은 출구 노드가 함 (socks5h 방식, DNS가 로컬로 새지 않음). `.mesh` 이름도 그대로 넘어감
-   - 출구 노드(`services`에 `type: exit`)는 받은 host:port로 **자기 네트워크에서** TCP 연결. **목적지 제한 없음**: 출구 노드의 localhost, 사설망, 클라우드 메타데이터 주소까지 닿음 (tailscale exit node와 같은 신뢰 모델). 그래서 접근 제어는 inbound `services` 규칙 하나로만 함
+   - CONNECT의 목적지(이름 또는 IP)를 해석하지 않고 그대로 target 노드의 **exit 서비스**로 보냄. 이름 해석은 출구 노드가 함 (socks5h 방식, DNS가 로컬로 새지 않음)
+   - 출구 노드(`services`에 `type: exit`)는 받은 host:port로 **자기 네트워크에서** TCP 연결. 누가 쓸 수 있는지는 inbound `services` 규칙으로 정하고, **어디로 갈 수 있는지는 exit 서비스의 목적지 규칙**으로 정함
+     - **기본은 인터넷만** (tailscale의 `autogroup:internet`과 같은 범위). 이름은 출구에서 풀고, 다이얼러가 실제로 연결하려는 IP마다 검사함 (DNS로 우회 불가)
+     - `allow_local: true`: 출구 호스트 자신. 루프백, `0.0.0.0/8`과 미지정 주소(::), 호스트에 붙은 모든 주소(공인 IP 포함: 0.0.0.0에 바인드한 서비스에 닿으므로), 링크 로컬(169.254.0.0/16, fe80::/10. 클라우드 메타데이터 169.254.169.254 포함)
+     - `allow_private: true`: 출구 호스트가 속한 사설망. RFC 1918, 100.64.0.0/10(CGNAT, tailscale 등), IPv6 ULA(fc00::/7. AWS의 IPv6 메타데이터 fd00:ec2::254도 여기)
+     - 항상 거부: 메시 오버레이 대역(출구 노드의 TUN을 거쳐 그 노드 이름으로 세션이 열리게 되므로), 멀티캐스트, 브로드캐스트
+     - well-known NAT64 주소(64:ff9b::/96)는 안에 든 IPv4로 판단
+     - 기본값에서는 exit을 허용해도 출구 노드의 localhost 포트가 열리지 않으므로, 그 노드의 포트 규칙이 그대로 의미를 가짐. `allow_local`을 켜면 그 peer에게 출구 노드의 모든 TCP 포트를 여는 것과 같음
      - 포트 규칙은 exit 요청을 허용하지 않음 (요청에 포트가 있어도). 자기 자신에 대한 포트 무조건 허용(2.1)도 exit에는 적용 안 됨
      - 출구 노드의 IP로 나가므로 남용 시 책임은 그 노드 소유자에게 있음. 허용 대상을 좁게 둘 것
-   - 오류: 거부·서비스 없음 → reply `0x02`, 연결 거부 → `0x05`, 이름 해석·도달 실패 → `0x04`
+   - 오류: 거부(inbound 규칙 또는 목적지 규칙)·서비스 없음 → reply `0x02`, 연결 거부 → `0x05`, 이름 해석·도달 실패 → `0x04`
    - TCP CONNECT만 지원. UDP ASSOCIATE는 `0x07`(command not supported). 인증 규칙은 socks5와 같음 (loopback이 아니면 인증 필수)
 
      ```

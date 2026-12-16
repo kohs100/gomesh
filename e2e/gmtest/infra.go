@@ -225,7 +225,7 @@ inbound:
 services:
   - {name: echo, type: subprocess, command: [cat]}
   - {name: secret, type: subprocess, command: [cat]}
-  - {name: internet, type: exit}
+  - {name: internet, type: exit, allow_local: true}   # testExit echoes off nat's loopback; default denial is unit-tested
 `, n.alias, n.alias, n.alias, n.group, portTCPEcho, portUDPEcho, portUDP6)
 	switch n.alias {
 	case "local":

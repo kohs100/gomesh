@@ -42,7 +42,8 @@ func init() {
 
 type Node struct {
 	keyLock         *os.File
-	outbound        bool // StartOutbound: opens sessions, serves none
+	ownAddrs        hostAddrs // addresses assigned on this host (TUN sources, exit rules)
+	outbound        bool      // StartOutbound: opens sessions, serves none
 	directDone      chan struct{}
 	observability   telemetry
 	noise           *noise.Transport
@@ -443,7 +444,7 @@ func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path
 			return
 		}
 		if service.Type == "exit" {
-			backend, err = dialExit(ctx, deadline, req.Host, req.Port)
+			backend, err = n.dialExit(ctx, deadline, service, req.Host, req.Port)
 		} else {
 			backend, err = startProcess(ctx, service.Command, os.Stderr)
 		}
@@ -451,7 +452,10 @@ func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path
 	if err != nil {
 		log.Printf("backend for %s: %v", id, err)
 		code := refusedCode
-		if req.Host != "" && !errors.Is(err, syscall.ECONNREFUSED) {
+		switch {
+		case errors.Is(err, errExitDestination):
+			code = deniedCode
+		case req.Host != "" && !errors.Is(err, syscall.ECONNREFUSED):
 			code = unreachableCode
 		}
 		writeHeader(s, response{code})
@@ -471,18 +475,4 @@ func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path
 		return
 	}
 	bridge(s, backend, func() { cancel(); s.Reset(); backend.Close() })
-}
-
-// dialExit connects an exit service session to host:port from this node's
-// own network, resolving names here. There is no destination restriction:
-// whoever an inbound rule grants the service reaches what this node reaches.
-func dialExit(ctx context.Context, deadline time.Time, host string, port uint16) (duplex, error) {
-	ctx, cancel := context.WithDeadline(ctx, deadline)
-	defer cancel()
-	var dialer net.Dialer
-	conn, err := dialer.DialContext(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(int(port))))
-	if err != nil {
-		return nil, err
-	}
-	return conn.(*net.TCPConn), nil
 }
