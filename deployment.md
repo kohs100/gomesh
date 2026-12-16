@@ -73,7 +73,8 @@
 
   [Service]
   ExecStart=/opt/gomesh/bin/gomesh serve %h/.config/gomesh/config.yaml
-  ExecReload=/bin/kill -HUP $MAINPID      # registry 다시 읽기
+  # SIGHUP: registry 다시 읽기 (systemd는 줄 끝 주석을 지원하지 않아 kill의 인자로 넘어감)
+  ExecReload=/bin/kill -HUP $MAINPID
   Restart=on-failure
   RestartSec=5
 
