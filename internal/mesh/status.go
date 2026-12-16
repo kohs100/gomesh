@@ -192,7 +192,7 @@ func (n *Node) queryStatus(ctx context.Context, alias string) (nodeStatus, error
 	if alias == "" || alias == n.config.Node.Alias {
 		return n.status(), nil
 	}
-	s, release, err := n.openSession(ctx, alias, request{Service: "status"}, "control")
+	s, release, err := n.openSession(ctx, alias, request{Service: "status"}, "control", true)
 	if err != nil {
 		return nodeStatus{}, err
 	}

@@ -29,14 +29,14 @@ func TestExitRequiresServiceRule(t *testing.T) {
 		t.Fatal(err)
 	}
 	exit := request{Service: "internet", Host: "example.com", Port: 80}
-	if c.allows("a", registry.Node{}, exit) || c.allows("self", registry.Node{}, exit) {
+	if c.allows("a", registry.Node{}, exit, false) || c.allows("self", registry.Node{}, exit, true) {
 		t.Fatal("exit granted without a service rule")
 	}
-	if !c.allows("a", registry.Node{}, request{Port: 80}) || !c.allows("self", registry.Node{}, request{Port: 80}) {
+	if !c.allows("a", registry.Node{}, request{Port: 80}, false) || !c.allows("self", registry.Node{}, request{Port: 80}, true) {
 		t.Fatal("port rule or self port no longer granted")
 	}
 	c.Inbound = append(c.Inbound, Rule{Services: []string{"internet"}, FromPeers: []string{"a"}})
-	if !c.allows("a", registry.Node{}, exit) {
+	if !c.allows("a", registry.Node{}, exit, false) {
 		t.Fatal("service rule does not grant exit")
 	}
 	for _, bad := range []Service{{Name: "x", Type: "exit", Command: []string{"/bin/cat"}}, {Name: "x", Type: "subprocess"}} {
@@ -189,7 +189,7 @@ func TestSocksRemoteThroughExit(t *testing.T) {
 	}
 	// The exit service needs a destination; a subprocess service takes none.
 	for _, req := range []request{{Service: "internet"}, {Service: "echo", Host: "localhost", Port: echoPort}} {
-		if _, _, err := a.openSession(ctx, "b", req, ""); err == nil || err.Error() != noServiceCode {
+		if _, _, err := a.openSession(ctx, "b", req, "", true); err == nil || err.Error() != noServiceCode {
 			t.Errorf("%+v: %v, want %s", req, err, noServiceCode)
 		}
 	}

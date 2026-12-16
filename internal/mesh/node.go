@@ -171,10 +171,12 @@ func (n *Node) Refresh(ctx context.Context) error {
 }
 
 func (n *Node) open(ctx context.Context, alias string, req request) (sessionStream, func(), error) {
-	return n.openSession(ctx, alias, req, n.config.CLI.Policy.AllowFwd)
+	return n.openSession(ctx, alias, req, n.config.CLI.Policy.AllowFwd, true)
 }
 
-func (n *Node) openSession(ctx context.Context, alias string, req request, class string) (sessionStream, func(), error) {
+// openSession opens a session to alias. local says the client is on this
+// host (frontend.local); it only matters for a session to this node itself.
+func (n *Node) openSession(ctx context.Context, alias string, req request, class string, local bool) (sessionStream, func(), error) {
 	ctx, cancel := context.WithTimeout(ctx, setupTimeout)
 	defer cancel()
 	target, found := n.registry.Snapshot().Node(alias)
@@ -195,7 +197,7 @@ func (n *Node) openSession(ctx context.Context, alias string, req request, class
 	var release func()
 	var err error
 	if id == n.host.ID() {
-		stream, err = n.openSelf(proto)
+		stream, err = n.openSelf(proto, local)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -326,10 +328,10 @@ func (n *Node) handle(s network.Stream, proto protocol.ID) {
 		s.Reset()
 		return
 	}
-	n.serveSession(s, proto, s.Conn().RemotePeer(), nil, deadline)
+	n.serveSession(s, proto, s.Conn().RemotePeer(), nil, deadline, false)
 }
 
-func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path []peer.ID, deadline time.Time) {
+func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path []peer.ID, deadline time.Time, local bool) {
 	var req request
 	if err := readHeader(s, &req); err != nil ||
 		(proto == tcpProtocol && (req.Port == 0 || req.Service != "" || req.Host != "")) ||
@@ -352,7 +354,7 @@ func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path
 		alias, _ := r.Alias(id)
 		node, _ := r.Node(alias)
 		sourceAlias, sourceNode = alias, node
-		if !n.config.allowsSession(alias, node, req) {
+		if !n.config.allowsSession(alias, node, req, local) {
 			return sessionError(deniedCode)
 		}
 		return nil
@@ -367,7 +369,7 @@ func (n *Node) serveSession(s sessionStream, proto protocol.ID, id peer.ID, path
 		return
 	}
 	if proto == udpProtocol {
-		n.serveUDP(ctx, s, sourceAlias, sourceNode)
+		n.serveUDP(ctx, s, sourceAlias, sourceNode, local)
 		return
 	}
 	var backend duplex

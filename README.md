@@ -1,6 +1,6 @@
 # gomesh
 
-go-libp2p 기반의 소규모 프라이빗 메시 네트워크. 각 노드의 localhost 서비스를 다른 노드에서 SOCKS5, TCP 포워딩, stdin/stdout 파이프로 쓸 수 있게 함.
+go-libp2p 기반의 소규모 프라이빗 메시 네트워크. 각 노드의 localhost 서비스를 다른 노드에서 SOCKS5, TCP 포워딩, TUN(오버레이 IPv6 주소로 직접 접속), stdin/stdout 파이프로 쓸 수 있게 함.
 
 - 노드끼리는 가능하면 **직접 연결** (direct dial, 안 되면 릴레이를 통한 DCUtR hole punching, 공통 릴레이가 없으면 fwd 경로를 통한 hole punching)
 - 직접 연결이 안 되는 쌍은 정책으로 허용한 경우에만 **애플리케이션 레벨 중계**(`/gomesh/fwd`, 릴레이 수는 보내는 쪽 설정, 기본 최대 3개)로 연결. 출발지와 목적지가 e2e Noise로 서로 인증하므로 릴레이는 페이로드를 볼 수 없음
@@ -155,6 +155,19 @@ gomesh serve /etc/gomesh/config.yaml
 
 ## 사용
 
+클라이언트가 메시에 들어오는 입구는 로컬 구성의 `listeners`와 CLI임.
+
+| 입구 | 받는 것 | 목적지 |
+|---|---|---|
+| `socks5` | SOCKS5 CONNECT, UDP ASSOCIATE | 메시 노드의 localhost 포트 (`<alias>.mesh` 또는 오버레이 주소) |
+| `socks5-remote` | SOCKS5 CONNECT | 아무 주소. 지정한 노드의 exit 서비스를 거쳐 그 노드의 네트워크로 나감 |
+| `tcp` | 일반 TCP 연결 | 구성에 고정한 노드의 포트 하나 |
+| `tun` | 호스트 전체의 오버레이 주소행 TCP/UDP | 주소의 주인 노드의 localhost 포트 |
+| `dns` | DNS 질의 | `.mesh` 이름 → 오버레이 주소 (세션 아님) |
+| CLI `dial`/`rsh` | stdin/stdout | 노드의 서비스 |
+
+모든 listener는 `policy`로 fwd 허용 class(`allow_fwd`, 없으면 direct만), 대역폭, 동시 세션 수를 정함.
+
 ### 목적지 주소
 - `home-01.mesh:3901` 또는 `[fd00:1234::2]:3901` → home-01의 localhost:3901
 - 목적지 쪽에서는 항상 `127.0.0.1`을 먼저, 안 되면 `::1`로 연결함
@@ -170,22 +183,41 @@ curl --socks5-hostname 127.0.0.1:1080 http://home-01.mesh:8080/
 - UDP는 신뢰성 있는 스트림 위로 보내므로 손실·순서 특성이 보존되지 않음 (재전송, head-of-line blocking 가능)
 - 인증 실패는 출발 IP별로 rate limit함 (IPv6는 /64 단위)
 
+### 원격 SOCKS5와 exit (`type: socks5-remote`)
+`ssh -D`처럼 지정한 노드를 출구로 삼아 메시 밖으로 나감.
+
+```sh
+curl --socks5-hostname 127.0.0.1:1082 https://example.com/   # oci 노드의 IP로 나감
+```
+
+- CONNECT 목적지(이름 또는 IP)를 해석하지 않고 그대로 `target`의 exit 서비스로 넘김. 이름 해석도 출구 노드가 함 (DNS가 로컬로 새지 않음)
+- 출구 노드는 `services`에 `type: exit` 서비스를 두고, `services` inbound 규칙으로만 허용함. 포트 규칙으로는 열리지 않음
+- 출구 노드에서 목적지 제한은 없음: 그 노드의 localhost, 사설망, 클라우드 메타데이터 주소까지 닿음. 허용 대상을 좁게 둘 것
+- TCP CONNECT만 지원. UDP ASSOCIATE는 command not supported(`0x07`)로 거부
+- 오류 응답: 거부·서비스 없음 → `0x02`, 연결 거부 → `0x05`, 이름 해석·도달 실패 → `0x04`
+- 인증 규칙은 `socks5`와 같음 (loopback이 아니면 인증 필수)
+
+### TCP 포워딩 (`type: tcp`)
+`listen`으로 받은 연결을 `target`의 노드·포트 하나로 그대로 넘김. 위 예시의 `garage-rpc`는 `127.0.0.1:3901` → home-01의 localhost:3901.
+
 ### TUN (`type: tun`)
 오버레이 주소로 가는 일반 TCP/UDP 트래픽을 그대로 받음 (tailscale처럼 호스트 전체에서 사용).
 
 - root가 영속 TUN 장치를 데몬 유저 소유로 만들고 `<prefix>::/128` 주소와 오버레이 `/64` 라우트를 붙여 둠 (`deploy/install-root.sh`). 데몬은 capability 없이 그 장치에 붙음
 - 데몬 안의 사용자 공간 TCP/IP 스택(tun2socks의 core, gVisor)이 TCP 연결과 UDP 흐름을 하나씩 세션으로 바꿈. 정책·대역폭·세션 수 제한은 다른 listener와 같음
 - 기동 시 장치에 registry 대역의 `::`가 없으면 실패함 (다른 대역으로 프로비저닝한 장치를 잡아냄)
-- TCP는 스택이 handshake를 먼저 끝내므로, 세션을 열 수 없으면 연결 직후 reset으로 보임
-- 자기 자신의 오버레이 주소로 가는 연결도 됨. 포트 접속은 inbound 규칙 없이 허용하고(어차피 localhost로 닿음), 서비스는 규칙을 적용함
+- TCP는 세션을 먼저 열고 handshake를 끝냄. 세션을 열 수 없으면 연결 거부(RST)로 보임
+- 이 호스트가 보낸 흐름만 받음. 출발 주소가 호스트의 주소가 아니면 버림 (IPv6 forwarding 호스트에서 다른 기기가 이 노드 신원을 쓰지 못하게)
+- 장치가 사라지면 listener가 실패하고 데몬이 종료됨 (서비스 관리자가 재시작)
+- 자기 자신의 오버레이 주소로 가는 연결도 됨. 포트 접속은 inbound 규칙 없이 허용하고(어차피 localhost로 닿음), 서비스는 규칙을 적용함. 랜 주소에 연 SOCKS listener를 거친 자기 자신 접속은 포트도 규칙이 필요함
 - 노드당 tun listener는 하나
 
 ### DNS
 `.mesh` 전용 권한 서버. 등록된 alias의 AAAA를 오버레이 주소로 응답하고, 미등록 이름은 NXDOMAIN, `.mesh` 밖의 질의는 REFUSED.
 
 ```sh
-resolvectl dns tun0 127.0.0.1:1053
-resolvectl domain tun0 '~mesh'
+resolvectl dns gomesh0 127.0.0.1:1053
+resolvectl domain gomesh0 '~mesh'
 ```
 
 ### CLI 파이프 (`dial`, `rsh`)

@@ -17,7 +17,7 @@ type selfStream struct{ *net.UnixConn }
 
 func (s selfStream) Reset() error { return s.Close() }
 
-func (n *Node) openSelf(proto protocol.ID) (sessionStream, error) {
+func (n *Node) openSelf(proto protocol.ID, local bool) (sessionStream, error) {
 	fds, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM|syscall.SOCK_CLOEXEC, 0)
 	if err != nil {
 		return nil, err
@@ -43,7 +43,7 @@ func (n *Node) openSelf(proto protocol.ID) (sessionStream, error) {
 	server.SetDeadline(deadline)
 	go func() {
 		defer server.Close()
-		n.serveSession(server, proto, n.host.ID(), nil, deadline)
+		n.serveSession(server, proto, n.host.ID(), nil, deadline, local)
 	}()
 	return selfStream{ends[0]}, nil
 }

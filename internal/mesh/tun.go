@@ -6,11 +6,18 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
 	"time"
 
 	"github.com/xjasonlyu/tun2socks/v2/core"
 	"github.com/xjasonlyu/tun2socks/v2/core/adapter"
 	"github.com/xjasonlyu/tun2socks/v2/core/device/tun"
+	"github.com/xjasonlyu/tun2socks/v2/core/option"
+	"gvisor.dev/gvisor/pkg/tcpip"
+	"gvisor.dev/gvisor/pkg/tcpip/adapters/gonet"
+	"gvisor.dev/gvisor/pkg/tcpip/stack"
+	"gvisor.dev/gvisor/pkg/tcpip/transport/tcp"
+	"gvisor.dev/gvisor/pkg/waiter"
 )
 
 // The tun listener: root provisions a persistent TUN device owned by the
@@ -22,6 +29,7 @@ import (
 // Each TCP connection and each UDP flow becomes a session to the node
 // that owns the destination address, under this listener's policy, just
 // like a SOCKS5 CONNECT or UDP ASSOCIATE.
+// Only flows from this host's own addresses are taken (see fromHost).
 
 // checkTUN makes sure device was provisioned for this mesh: it must carry
 // the prefix's first address (::), so a device set up for another prefix is caught at
@@ -54,17 +62,53 @@ func (n *Node) serveTUN(ctx context.Context, config Listener, f *frontend) error
 		return fmt.Errorf("attach to %s: %w (is it owned by this user?)", config.Device, err)
 	}
 	defer dev.Close()
-	stack, err := core.CreateStack(&core.Config{
-		LinkEndpoint:     dev,
-		TransportHandler: &tunHandler{n: n, ctx: ctx, policy: config.Policy, f: f},
+	h := &tunHandler{n: n, ctx: ctx, policy: config.Policy, f: f}
+	link := &tunLink{LinkEndpoint: dev}
+	s, err := core.CreateStack(&core.Config{
+		LinkEndpoint:     link,
+		TransportHandler: h,
+		Options: []option.Option{func(s *stack.Stack) error {
+			link.install = func() {
+				s.SetTransportProtocolHandler(tcp.ProtocolNumber, tcp.NewForwarder(s, 0, 2<<10, h.tcp).HandlePacket)
+			}
+			return nil
+		}},
 	})
 	if err != nil {
 		return err
 	}
-	<-ctx.Done()
-	stack.Close()
-	stack.Wait()
-	return nil
+	defer func() { s.Close(); s.Wait() }()
+	// The device's reader stops when its fd fails, as when the device is
+	// deleted or recreated by the root unit. Fail then, so the daemon exits
+	// and its service manager restarts it on the new device.
+	dead := make(chan struct{})
+	go func() { dev.Wait(); close(dead) }()
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-dead:
+		return fmt.Errorf("tun device %s stopped delivering packets (deleted or recreated?)", config.Device)
+	}
+}
+
+// tunLink is the TUN device with one change: when the stack attaches to
+// it, it first puts in our own TCP forwarder in place of tun2socks's.
+// tun2socks completes the handshake before handing over a connection, so a
+// refused session would look like a connect followed by EOF; ours opens the
+// session first and answers the SYN with a reset when it can't. The stack
+// only allows replacing handlers before packets flow, and attaching the
+// device is the last step before they do.
+type tunLink struct {
+	stack.LinkEndpoint
+	install func()
+}
+
+func (l *tunLink) Attach(dispatcher stack.NetworkDispatcher) {
+	if dispatcher != nil && l.install != nil {
+		l.install()
+		l.install = nil
+	}
+	l.LinkEndpoint.Attach(dispatcher)
 }
 
 type tunHandler struct {
@@ -72,40 +116,71 @@ type tunHandler struct {
 	ctx    context.Context
 	policy ListenerPolicy
 	f      *frontend
+	host   hostAddrs
 }
 
 // target maps a destination address to the node that owns it.
-func (h *tunHandler) target(local []byte) (string, bool) {
-	dst, ok := netip.AddrFromSlice(local)
+func (h *tunHandler) target(local tcpip.Address) (string, bool) {
+	dst, ok := netip.AddrFromSlice(local.AsSlice())
 	if !ok {
 		return "", false
 	}
 	return h.n.registry.Snapshot().Resolve(dst.Unmap().String())
 }
 
-// The stack has already completed the TCP handshake with the client when
-// this runs; if no session can be opened, the connection is reset.
-func (h *tunHandler) HandleTCP(conn adapter.TCPConn) { go h.tcp(conn) }
+// fromHost reports whether a flow's source is an address of this host.
+// The overlay route points at the device for the whole host, so on a host
+// that forwards IPv6, other machines could send through it and act as
+// this node. Only traffic this host originates is taken (frontend.local).
+func (h *tunHandler) fromHost(remote tcpip.Address) bool {
+	src, ok := netip.AddrFromSlice(remote.AsSlice())
+	return ok && h.host.has(src.Unmap())
+}
 
-func (h *tunHandler) tcp(conn adapter.TCPConn) {
-	defer conn.Close()
-	// The stack's connections are gonet.TCPConn, which can half-close.
-	client, ok := conn.(duplex)
-	id := conn.ID()
-	alias, found := h.target(id.LocalAddress.AsSlice())
-	if !ok || !found {
+// HandleTCP is never called: tunLink installs tcp in place of the
+// tun2socks forwarder that would call it.
+func (h *tunHandler) HandleTCP(conn adapter.TCPConn) { conn.Close() }
+
+// tcp opens the session before completing the handshake, so a client that
+// can't be served sees its connection refused (a reset answering its SYN).
+// Retransmitted SYNs are ignored meanwhile.
+func (h *tunHandler) tcp(r *tcp.ForwarderRequest) {
+	id := r.ID()
+	if !h.fromHost(id.RemoteAddress) {
+		r.Complete(false) // drop silently, as a filtered address would
+		return
+	}
+	alias, found := h.target(id.LocalAddress)
+	if !found {
+		r.Complete(true)
 		return
 	}
 	release, ok := h.f.acquire()
 	if !ok {
+		r.Complete(true)
 		return
 	}
 	defer release()
-	stream, done, err := h.n.openSession(h.ctx, alias, request{Port: id.LocalPort}, h.policy.AllowFwd)
+	stream, done, err := h.n.openSession(h.ctx, alias, request{Port: id.LocalPort}, h.policy.AllowFwd, true)
 	if err != nil {
+		r.Complete(true)
 		return
 	}
 	defer done()
+	var queue waiter.Queue
+	ep, tcpErr := r.CreateEndpoint(&queue)
+	r.Complete(tcpErr != nil)
+	if tcpErr != nil {
+		stream.Reset()
+		return
+	}
+	ep.SocketOptions().SetKeepAlive(true)
+	idle, interval := tcpip.KeepaliveIdleOption(time.Minute), tcpip.KeepaliveIntervalOption(30*time.Second)
+	ep.SetSockOpt(&idle)
+	ep.SetSockOpt(&interval)
+	ep.SetSockOptInt(tcpip.KeepaliveCountOption, 9)
+	client := gonet.NewTCPConn(&queue, ep)
+	defer client.Close()
 	h.f.pipe(h.ctx, client, stream)
 }
 
@@ -118,8 +193,8 @@ func (h *tunHandler) udp(conn adapter.UDPConn) {
 	defer conn.Close()
 	id := conn.ID()
 	port := id.LocalPort
-	alias, ok := h.target(id.LocalAddress.AsSlice())
-	if !ok || port == 0 {
+	alias, ok := h.target(id.LocalAddress)
+	if !ok || port == 0 || !h.fromHost(id.RemoteAddress) {
 		return
 	}
 	release, ok := h.f.acquire()
@@ -129,7 +204,7 @@ func (h *tunHandler) udp(conn adapter.UDPConn) {
 	defer release()
 	ctx, cancel := context.WithCancel(h.ctx)
 	defer cancel()
-	stream, done, err := h.n.openSession(ctx, alias, request{UDP: true}, h.policy.AllowFwd)
+	stream, done, err := h.n.openSession(ctx, alias, request{UDP: true}, h.policy.AllowFwd, true)
 	if err != nil {
 		return
 	}
@@ -176,4 +251,36 @@ func (h *tunHandler) udp(conn adapter.UDPConn) {
 		}
 		stream.SetWriteDeadline(time.Time{})
 	}
+}
+
+// hostAddrs is the set of addresses assigned on this host. A miss re-reads
+// it, at most once a second, so a newly added address is seen and a removed
+// one is forgotten at the next miss.
+type hostAddrs struct {
+	mu      sync.Mutex
+	set     map[netip.Addr]bool
+	checked time.Time
+}
+
+func (a *hostAddrs) has(addr netip.Addr) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.set[addr] {
+		return true
+	}
+	if time.Since(a.checked) < time.Second {
+		return false
+	}
+	a.checked = time.Now()
+	addrs, err := net.InterfaceAddrs()
+	if err != nil {
+		return false
+	}
+	a.set = make(map[netip.Addr]bool, len(addrs))
+	for _, assigned := range addrs {
+		if prefix, err := netip.ParsePrefix(assigned.String()); err == nil {
+			a.set[prefix.Addr().Unmap()] = true
+		}
+	}
+	return a.set[addr]
 }

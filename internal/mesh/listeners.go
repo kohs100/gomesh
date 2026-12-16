@@ -55,8 +55,7 @@ func validateListeners(config []Listener) error {
 		if l.Device != "" {
 			return fmt.Errorf("listener %q: device is only for type tun", l.Name)
 		}
-		host, _, err := net.SplitHostPort(l.Listen)
-		if err != nil {
+		if _, _, err := net.SplitHostPort(l.Listen); err != nil {
 			return fmt.Errorf("listener %q: %w", l.Name, err)
 		}
 		switch l.Type {
@@ -69,8 +68,7 @@ func validateListeners(config []Listener) error {
 			if (l.Type == "socks5-remote") != (l.Target.Peer != "" && l.Target.Service != "") || l.Target.Port != 0 {
 				return fmt.Errorf("listener %q: target.peer and target.service are for type socks5-remote, which requires both", l.Name)
 			}
-			ip, _ := netip.ParseAddr(host)
-			if l.Auth.Type == "" && !ip.IsLoopback() && host != "localhost" {
+			if l.Auth.Type == "" && !loopbackListen(l.Listen) {
 				return fmt.Errorf("non-loopback SOCKS listener %q requires authentication", l.Name)
 			}
 			if l.Auth.Type != "" && (l.Auth.Type != "userpass" || l.Auth.CredentialsFile == "") {
@@ -83,11 +81,28 @@ func validateListeners(config []Listener) error {
 	return nil
 }
 
+// loopbackListen reports whether a listen address only takes clients on
+// this host.
+func loopbackListen(listen string) bool {
+	host, _, err := net.SplitHostPort(listen)
+	if err != nil {
+		return false
+	}
+	ip, _ := netip.ParseAddr(host)
+	return ip.IsLoopback() || host == "localhost"
+}
+
 type frontend struct {
 	limit [2]*rate.Limiter
 	slots chan struct{}
 	assoc chan struct{}
 	auth  *socksAuth
+	// local: every client of this frontend is on this host, so a session
+	// to this node itself may reach its ports without an inbound rule
+	// (they are reachable over localhost anyway). True for loopback SOCKS,
+	// TUN (which drops forwarded traffic) and tcp listeners, whose target
+	// is fixed by the node's own config.
+	local bool
 }
 
 func (f *frontend) acquire() (func(), bool) {
@@ -150,6 +165,12 @@ func (n *Node) serveListener(ctx context.Context, config Listener) error {
 	if config.Policy.MaxSessions > 0 {
 		f.slots = make(chan struct{}, config.Policy.MaxSessions)
 	}
+	switch config.Type {
+	case "tun", "tcp":
+		f.local = true
+	case "socks5", "socks5-remote":
+		f.local = loopbackListen(config.Listen)
+	}
 	if config.Type == "tun" {
 		return n.serveTUN(ctx, config, &f)
 	}
@@ -190,7 +211,7 @@ func (n *Node) serveListener(ctx context.Context, config Listener) error {
 				return
 			}
 			defer release()
-			if stream, done, err := n.openSession(ctx, config.Target.Peer, request{Port: config.Target.Port}, config.Policy.AllowFwd); err == nil {
+			if stream, done, err := n.openSession(ctx, config.Target.Peer, request{Port: config.Target.Port}, config.Policy.AllowFwd, f.local); err == nil {
 				defer done()
 				f.pipe(ctx, conn, stream)
 			}

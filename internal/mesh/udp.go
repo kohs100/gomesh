@@ -116,7 +116,7 @@ func (b *udpBackend) close() {
 	}
 }
 
-func (n *Node) serveUDP(parent context.Context, s sessionStream, alias string, source registry.Node) {
+func (n *Node) serveUDP(parent context.Context, s sessionStream, alias string, source registry.Node, local bool) {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { s.Reset() })
@@ -145,7 +145,7 @@ func (n *Node) serveUDP(parent context.Context, s sessionStream, alias string, s
 			return
 		}
 		touch()
-		if !n.config.allows(alias, source, request{Port: port, UDP: true}) {
+		if !n.config.allows(alias, source, request{Port: port, UDP: true}, local) {
 			continue
 		}
 		backend := backends[port]

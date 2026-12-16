@@ -196,10 +196,13 @@ func (c *Config) validate() error {
 	return nil
 }
 
-func (c Config) allows(alias string, node registry.Node, req request) bool {
-	if alias == c.Node.Alias && req.Port != 0 && req.Service == "" {
-		// A port on this node is reachable over localhost anyway. Services
-		// still need a rule: they run commands as the daemon's user.
+// allows reports whether the inbound rules let alias open req. local marks
+// a session to this node itself from a frontend whose clients are on this
+// host (see frontend.local).
+func (c Config) allows(alias string, node registry.Node, req request, local bool) bool {
+	if local && alias == c.Node.Alias && req.Port != 0 && req.Service == "" {
+		// A local client reaches this node's ports over localhost anyway.
+		// Services still need a rule: they run commands as the daemon's user.
 		return true
 	}
 	for _, r := range c.Inbound {
@@ -228,7 +231,7 @@ func (c Config) allows(alias string, node registry.Node, req request) bool {
 	return false
 }
 
-func (c Config) allowsSession(alias string, node registry.Node, req request) bool {
+func (c Config) allowsSession(alias string, node registry.Node, req request, local bool) bool {
 	if req.UDP {
 		// Each UDP datagram is authorized independently against the admitted policy.
 		return true
@@ -236,10 +239,10 @@ func (c Config) allowsSession(alias string, node registry.Node, req request) boo
 	if req.Service == "status" {
 		for _, r := range c.Inbound {
 			if slices.Contains(r.Services, "status") {
-				return c.allows(alias, node, req)
+				return c.allows(alias, node, req, local)
 			}
 		}
 		return true
 	}
-	return c.allows(alias, node, req)
+	return c.allows(alias, node, req, local)
 }

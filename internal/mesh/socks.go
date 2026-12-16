@@ -266,7 +266,7 @@ func (n *Node) serveSOCKS(ctx context.Context, conn *net.TCPConn, config Listene
 		return
 	}
 	defer release()
-	stream, done, err := n.openSession(ctx, alias, req, policy.AllowFwd)
+	stream, done, err := n.openSession(ctx, alias, req, policy.AllowFwd, f.local)
 	if err != nil {
 		code := byte(4)
 		var status sessionError
@@ -380,7 +380,7 @@ func (n *Node) associateUDP(parent context.Context, control *net.TCPConn, f *fro
 			if !ok {
 				continue
 			}
-			stream, done, err := n.openSession(ctx, alias, request{UDP: true}, policy.AllowFwd)
+			stream, done, err := n.openSession(ctx, alias, request{UDP: true}, policy.AllowFwd, f.local)
 			if err != nil {
 				release()
 				continue

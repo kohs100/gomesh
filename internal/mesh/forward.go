@@ -415,5 +415,5 @@ func (n *Node) acceptForward(ctx context.Context, s network.Stream, h forwardHea
 		s.Reset()
 		return
 	}
-	n.serveSession(stream, kind.Protocol, channel.RemotePeer(), h.Past, deadline)
+	n.serveSession(stream, kind.Protocol, channel.RemotePeer(), h.Past, deadline, false)
 }

@@ -62,7 +62,8 @@
   ```
   - 기동 시 장치에 registry 대역의 `::`가 없으면 실패한다 (설치 스크립트의 prefix와 registry가 어긋난 경우).
   - 자기 자신의 오버레이 주소로 가는 연결도 처리한다 (포트 접속은 inbound 규칙 없이 허용, 서비스는 규칙 적용).
-  - gVisor 네트워크 스택을 직접 쓰는 방식은 대안으로 남겨 둔다.
+  - 이 호스트가 보낸 흐름만 받는다. IPv6 forwarding을 켠 호스트에서도 다른 기기의 패킷은 버린다.
+  - 장치를 지우거나 다시 만들면 데몬이 오류로 종료되고, 아래 유닛의 `Restart=on-failure`로 다시 붙는다.
 
 ### 데몬 서비스 (user systemd)
 - `~/.config/systemd/user/gomesh.service`

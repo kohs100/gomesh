@@ -233,7 +233,7 @@ relay_service:
 - **대역의 첫 주소 `<prefix>::`는 예약** (registry 검증에서 거부): 모든 노드의 TUN 인터페이스 주소. root가 프로비저닝할 때는 그 노드의 오버레이 주소를 모르므로 공통 주소를 씀
   - subnet-router anycast 주소와 겹치지만 문제없음: `/128`로 붙이므로 IPv6 forwarding 호스트에서도 커널이 anycast 항목을 만들지 않고(실측), 이 주소는 호스트 밖으로 나가지 않음 (TUN 패킷은 데몬이 세션으로 바꾸고, 목적지는 자기 localhost로 연결)
 - 그 외 목적지로 SOCKS5 요청이 오면 reply `0x02 (not allowed by ruleset)`
-- **자기 자신이 목적지인 세션**도 지원 (TUN에서 자기 주소로 가는 연결 등): 프로세스 안의 소켓 쌍으로 목적지 쪽 세션 처리를 그대로 탐. 포트 접속은 inbound 규칙 없이 허용(localhost로 어차피 닿음), 서비스는 데몬 유저로 명령을 실행하므로 규칙을 적용
+- **자기 자신이 목적지인 세션**도 지원 (TUN에서 자기 주소로 가는 연결 등): 프로세스 안의 소켓 쌍으로 목적지 쪽 세션 처리를 그대로 탐. 포트 접속은 **클라이언트가 이 호스트에 있는 frontend**(TUN, loopback SOCKS, tcp listener, CLI)에서 온 경우에만 inbound 규칙 없이 허용(localhost로 어차피 닿음). 랜 주소에 연 SOCKS listener처럼 다른 기기의 클라이언트를 받는 frontend에서는 규칙이 있어야 함. 서비스는 데몬 유저로 명령을 실행하므로 항상 규칙을 적용
 
 ### 2.2 프론트엔드
 속성(정책)을 달리해서 여러 개를 열 수 있음. 예: 대역폭 제한된 공개 SOCKS5, 제한 없는 localhost SOCKS5, direct만 쓰는 RPC 포워딩.
@@ -286,15 +286,16 @@ relay_service:
    - 장치는 root가 프로비저닝함: 영속 TUN을 **데몬 유저 소유**로 만들고(`ip tuntap add ... user gomesh`), 주소 `<prefix>::/128`, 라우트 `<prefix>::/64`. 데몬은 capability 없이 붙고, 다른 유저는 처리기를 붙일 수 없음. 사용 자체는 호스트 전체 (tailscale과 같음)
    - 데몬 안의 사용자 공간 TCP/IP 스택(tun2socks core, gVisor)이 종단함. TCP 연결 하나, UDP 흐름(출발 주소·포트 ↔ 목적지 주소·포트) 하나가 각각 세션 하나. 정책·대역폭·세션 수 제한은 다른 listener와 같음
    - UDP 흐름에는 목적지 포트에서 온 데이터그램만 돌려줌 (connected socket 의미)
-   - TCP는 스택이 handshake를 먼저 끝냄. 세션을 열 수 없으면 연결 직후 reset
+   - TCP는 세션을 먼저 열고 나서 handshake를 끝냄 (TCP forwarder만 gVisor로 직접 구성). 세션을 열 수 없으면(거부, 경로 없음, 세션 수 초과, 미등록 주소) SYN에 RST로 답해서 클라이언트는 연결 거부로 봄. 세션을 여는 동안 재전송된 SYN은 무시
+   - **이 호스트가 보낸 흐름만 받음**: 출발 주소가 호스트에 붙은 주소가 아니면 버림 (TCP는 응답 없이). 오버레이 라우트는 호스트 전체에 걸리므로, IPv6 forwarding을 켠 호스트에서는 다른 기기의 패킷도 장치로 들어와 이 노드의 신원으로 세션을 열 수 있기 때문
+   - 장치가 사라지면(삭제, root 유닛의 재생성) listener가 오류로 끝나서 데몬이 종료됨. 서비스 관리자가 재시작해 새 장치에 붙음
    - 기동 시 장치에 registry 대역의 `::`가 없으면 실패 (다른 대역으로 프로비저닝한 장치를 잡아냄). 노드당 하나
-   - gVisor 스택을 직접 쓰는 방식(세션이 열린 뒤 handshake를 끝내 연결 거부를 그대로 전달 등)은 필요하면 검토
 5. **DNS** (`type: dns`): `.mesh` 전용 권한 응답 서버 (TUN 사용 시 이름 해석용)
    - 등록된 alias의 AAAA → 오버레이 IPv6. 등록된 alias의 다른 타입 → NODATA
    - `.mesh` 아래 미등록 이름 → NXDOMAIN
    - `.mesh` 밖의 질의 → REFUSED (재귀 질의 없음)
    - registry 스냅샷을 질의 시점에 읽으므로 핫 리로드가 자동 반영
-   - OS 연동은 운영 설정 (예: systemd-resolved `resolvectl dns tun0 127.0.0.1:1053`, `resolvectl domain tun0 '~mesh'`)
+   - OS 연동은 운영 설정 (예: systemd-resolved `resolvectl dns gomesh0 127.0.0.1:1053`, `resolvectl domain gomesh0 '~mesh'`)
    - 제약: 오버레이가 IPv6 전용이라 IPv4 전용 앱은 TUN 경로로 사용 불가
 
 ## 3. 세션 프로토콜
