@@ -21,10 +21,20 @@
   <section class="card">
     <div class="cardhead">
       <h2>Connections</h2>
-      <div id="matrixlegend" class="legend"></div>
+      <div class="toggle" id="viewtoggle" role="group" aria-label="Connections view">
+        <button type="button" data-view="graph">Graph</button>
+        <button type="button" data-view="matrix">Matrix</button>
+      </div>
     </div>
-    <div class="tablewrap"><table id="matrix" class="matrix" aria-label="Connections each node reports"></table></div>
-    <p class="muted small">Row = the node that reports, column = the node it reports about. Relays (R) come first. Click a node name for its detail.</p>
+    <div id="matrixlegend" class="legend"></div>
+    <div id="view-graph">
+      <div class="graphwrap"><svg id="graph" viewBox="0 0 720 720" role="img" aria-label="Connections between mesh nodes"></svg></div>
+      <p class="muted small">One line per node pair, from what both ends report. Hover a node to see only its links; click it for its detail.</p>
+    </div>
+    <div id="view-matrix" hidden>
+      <div class="tablewrap"><table id="matrix" class="matrix" aria-label="Connections each node reports"></table></div>
+      <p class="muted small">Row = the node that reports, column = the node it reports about. Relays (R) come first. Click a node name for its detail.</p>
+    </div>
   </section>
   <section class="card">
     <h2>Nodes</h2>

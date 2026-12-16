@@ -178,7 +178,7 @@ function renderTiles(m, list) {
   const daemons = m.nodes.filter((n) => !n.noDaemon || n.status).length;
   const relays = m.nodes.filter((n) => n.relay);
   const relaysUp = relays.filter((n) => n.status).length;
-  const pairs = topologyEdges(m).filter((e) => e.mode === "direct").length;
+  const pairs = pairReports(m).filter((p) => p.direct.size).length;
   const sessions = m.nodes.reduce((a, n) => a + (n.status?.active_sessions_by_hop_count || []).reduce((x, y) => x + y, 0), 0);
   const worst = list.find((a) => a.level !== "info");
   const tile = (label, value, sub) => `<div class="tile"><div class="label">${label}</div><div class="value">${value}</div><div class="sub">${sub}</div></div>`;
@@ -195,23 +195,6 @@ function renderAlerts(list) {
   $("alertlist").innerHTML = list
     .map((a) => `<li>${badge(a.level)}<span>${a.node ? `<b>${esc(a.node)}</b> ` : ""}${esc(a.text)}</span></li>`)
     .join("");
-}
-
-// topologyEdges merges what both ends report: a pair is direct if either
-// side has a direct connection; transports are listed once.
-function topologyEdges(m) {
-  const edges = new Map();
-  for (const n of m.nodes) {
-    for (const c of n.status?.connections || []) {
-      const other = m.aliasOf(c.peer);
-      const key = [n.alias, other].sort().join("\u0000");
-      const e = edges.get(key) || { a: [n.alias, other].sort()[0], b: [n.alias, other].sort()[1], mode: "circuit", transports: new Set(), since: c.since };
-      if (c.mode === "direct") { e.mode = "direct"; e.transports.add(c.transport); }
-      if (c.since < e.since) e.since = c.since;
-      edges.set(key, e);
-    }
-  }
-  return [...edges.values()];
 }
 
 // renderMatrix shows what every node reports about every other: row A,
@@ -263,10 +246,134 @@ function renderMatrix(m) {
     el.onclick = (evt) => { evt.stopPropagation(); showTip(evt, tips[+el.dataset.tip]); }; // touch screens
   });
   table.querySelectorAll("th[data-node]").forEach((th) => (th.onclick = () => select(th.dataset.node)));
-  $("matrixlegend").innerHTML =
-    `<span><span class="cell tcp"></span>direct TCP</span><span><span class="cell quic"></span>direct QUIC</span>` +
-    `<span><span class="cell both"></span>both</span><span><span class="cell circuit"></span>circuit only</span>` +
-    `<span><span class="cell none"></span>none</span><span><span class="cell tcp res"></span>reservation held</span>`;
+}
+
+let view = new URLSearchParams(location.search).get("view") ||
+  (() => { try { return localStorage.getItem("gomesh-dash-view") || "graph"; } catch { return "graph"; } })();
+
+function renderLegend() {
+  const line = (style) => `<svg width="26" height="8" aria-hidden="true"><line x1="0" x2="26" y1="4" y2="4" stroke-width="2.2" style="${style}"/></svg>`;
+  $("matrixlegend").innerHTML = view === "graph"
+    ? `<span>${line("stroke:var(--series-1)")}direct TCP</span><span>${line("stroke:var(--series-2)")}direct QUIC</span>` +
+      `<span>${line("stroke:var(--neutral-mark);stroke-dasharray:5 4")}circuit only</span>` +
+      `<span>${line("stroke:var(--series-1);stroke-dasharray:2 4")}seen by one end only</span>` +
+      `<span><svg width="10" height="10" aria-hidden="true"><circle cx="5" cy="5" r="3.5" style="fill:var(--text-primary)"/></svg>reservation (dot near the relay)</span>` +
+      `<span><svg width="14" height="14" aria-hidden="true"><rect x="1" y="1" width="12" height="12" rx="3" style="fill:none;stroke:var(--text-primary)"/></svg>relay</span>` +
+      `<span><svg width="14" height="14" aria-hidden="true"><circle cx="7" cy="7" r="6" style="fill:none;stroke:var(--series-1);stroke-width:2.5"/></svg>this dashboard's node</span>`
+    : `<span><span class="cell tcp"></span>direct TCP</span><span><span class="cell quic"></span>direct QUIC</span>` +
+      `<span><span class="cell both"></span>both</span><span><span class="cell circuit"></span>circuit only</span>` +
+      `<span><span class="cell none"></span>none</span><span><span class="cell tcp res"></span>reservation held</span>`;
+}
+
+function setView(v) {
+  view = v;
+  try { localStorage.setItem("gomesh-dash-view", v); } catch {}
+  $("view-graph").hidden = v !== "graph";
+  $("view-matrix").hidden = v !== "matrix";
+  document.querySelectorAll("#viewtoggle button").forEach((b) => b.classList.toggle("active", b.dataset.view === v));
+  render();
+}
+
+// pairReports joins both ends' connection lists into one entry per pair.
+function pairReports(m) {
+  const pairs = new Map();
+  for (const n of m.nodes) {
+    for (const c of n.status?.connections || []) {
+      const other = m.aliasOf(c.peer);
+      const [a, b] = [n.alias, other].sort();
+      const key = a + "\u0000" + b;
+      const p = pairs.get(key) || { a, b, direct: new Set(), circuit: false, since: c.since, saidBy: new Set() };
+      if (c.mode === "direct") p.direct.add(c.transport); else p.circuit = true;
+      if (c.since < p.since) p.since = c.since;
+      p.saidBy.add(n.alias);
+      pairs.set(key, p);
+    }
+  }
+  return [...pairs.values()];
+}
+
+// renderGraph: every node on one ring (relays first, as in the matrix),
+// one chord per connected pair. Hovering a node fades everything else.
+function renderGraph(m) {
+  const svg = $("graph");
+  // Sizes are in viewBox units, chosen from the drawn width so labels stay
+  // about 12px on a phone as on a desktop.
+  const W = 720, cx = W / 2, cy = W / 2;
+  const scale = W / (svg.getBoundingClientRect().width || 680);
+  const order = [...m.nodes].sort((a, b) => (b.relay - a.relay) || a.alias.localeCompare(b.alias));
+  const N = order.length;
+  const fs = 12.5 * scale, r = Math.max(N > 14 ? 10 : 13, 8 * scale), gap = 8 * scale;
+  const longest = Math.max(4, ...order.map((n) => n.alias.length + (n.alias === selected ? 2 : 0)));
+  const R = Math.max(W * 0.18, W / 2 - r - gap - 0.58 * fs * longest - 6);
+  const pos = new Map(), angle = new Map();
+  order.forEach((n, i) => {
+    const a = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(1, N);
+    angle.set(n.alias, a);
+    pos.set(n.alias, N === 1 ? [cx, cy] : [cx + R * Math.cos(a), cy + R * Math.sin(a)]);
+  });
+  const byAlias = new Map(order.map((n) => [n.alias, n]));
+  const tips = [];
+  let edges = "", dots = "";
+  for (const p of pairReports(m)) {
+    if (!pos.has(p.a) || !pos.has(p.b)) continue;
+    const [x1, y1] = pos.get(p.a), [x2, y2] = pos.get(p.b);
+    const cls = p.direct.size ? (p.direct.has("tcp") ? "tcp" : "quic") : "circuit";
+    // Both ends answer status but only one lists the connection.
+    const oneway = p.saidBy.size === 1 && byAlias.get(p.a)?.status && byAlias.get(p.b)?.status;
+    const d = `M${x1.toFixed(1)},${y1.toFixed(1)}L${x2.toFixed(1)},${y2.toFixed(1)}`;
+    const ends = `data-a="${esc(p.a)}" data-b="${esc(p.b)}"`;
+    edges += `<path class="edge ${cls}${oneway ? " oneway" : ""}" ${ends} d="${d}"/>`;
+    if (p.direct.size > 1) edges += `<path class="edge quic" ${ends} d="${d}" stroke-dasharray="3 9"/>`;
+    const who = [...p.saidBy].map(esc).join(" and ");
+    tips.push(`<b>${esc(p.a)} ↔ ${esc(p.b)}</b><br>${p.direct.size ? "direct " + [...p.direct].join(" + ") : "circuit only"}<br><span class="muted">reported by ${who} · since ${ago(p.since)}</span>`);
+    edges += `<path class="hit" data-tip="${tips.length - 1}" d="${d}"/>`;
+  }
+  for (const n of order) {
+    for (const id of Object.keys(n.status?.reservations || {})) {
+      const relay = m.aliasOf(id);
+      if (!pos.has(relay)) continue;
+      const [x1, y1] = pos.get(n.alias), [x2, y2] = pos.get(relay);
+      const len = Math.hypot(x2 - x1, y2 - y1) || 1, t = 1 - (r + 4 * scale + 3) / len;
+      dots += `<circle class="res" data-a="${esc(n.alias)}" data-b="${esc(relay)}" cx="${(x1 + (x2 - x1) * t).toFixed(1)}" cy="${(y1 + (y2 - y1) * t).toFixed(1)}" r="${(3 * scale).toFixed(1)}"/>`;
+    }
+  }
+  let nodes = "";
+  for (const n of order) {
+    const [x, y] = pos.get(n.alias), a = angle.get(n.alias);
+    const state = !n.status ? (n.noDaemon ? " nodaemon" : " down") : "";
+    const cls = `node${state}${n.alias === m.reg.self ? " self" : ""}`;
+    const shape = n.relay
+      ? `<rect class="${cls}" x="${x - r}" y="${y - r}" width="${2 * r}" height="${2 * r}" rx="5"/>`
+      : `<circle class="${cls}" cx="${x}" cy="${y}" r="${r}"/>`;
+    const lx = cx + (R + r + gap) * Math.cos(a), ly = cy + (R + r + gap) * Math.sin(a);
+    const anchor = Math.cos(a) > 0.3 ? "start" : Math.cos(a) < -0.3 ? "end" : "middle";
+    const dy = Math.sin(a) > 0.3 ? fs * 0.85 : Math.sin(a) < -0.3 ? -fs * 0.15 : fs * 0.35;
+    const label = n.alias + (n.alias === selected ? " ◂" : "");
+    nodes += `<g class="nodeg" data-node="${esc(n.alias)}">${shape}<text x="${lx.toFixed(1)}" y="${(ly + dy).toFixed(1)}" text-anchor="${anchor}" font-size="${fs.toFixed(1)}">${esc(label)}</text></g>`;
+  }
+  svg.innerHTML = edges + dots + nodes;
+  svg.querySelectorAll(".hit").forEach((el) => {
+    el.onmousemove = (evt) => showTip(evt, tips[+el.dataset.tip]);
+    el.onmouseleave = hideTip;
+    el.onclick = (evt) => { evt.stopPropagation(); showTip(evt, tips[+el.dataset.tip]); };
+  });
+  const focus = (alias) => {
+    svg.classList.toggle("focus", !!alias);
+    const linked = new Set([alias]);
+    svg.querySelectorAll(".edge, .res").forEach((el) => {
+      const hit = alias && (el.dataset.a === alias || el.dataset.b === alias);
+      el.classList.toggle("hl", !!hit);
+      if (hit) { linked.add(el.dataset.a); linked.add(el.dataset.b); }
+    });
+    svg.querySelectorAll("g.nodeg").forEach((g) => g.classList.toggle("hl", linked.has(g.dataset.node)));
+  };
+  svg.querySelectorAll("g.nodeg").forEach((g) => {
+    const n = byAlias.get(g.dataset.node);
+    g.onmouseenter = () => focus(n.alias);
+    g.onmousemove = (evt) => showTip(evt, `<b>${esc(n.alias)}</b>${n.relay ? " (relay)" : ""}<br>${n.status ? `${(n.status.connections || []).length} connections` : n.noDaemon ? "no daemon" : "not answering: " + esc(n.statusFailure || "")}`);
+    g.onmouseleave = () => { focus(null); hideTip(); };
+    g.onclick = () => select(n.alias);
+  });
 }
 
 function nodeState(n) {
@@ -417,7 +524,14 @@ function meshHTML(m, st, mt) {
 }
 
 // ---------- wiring ----------
+$("viewtoggle").addEventListener("click", (evt) => { if (evt.target.dataset.view) setView(evt.target.dataset.view); });
+document.querySelectorAll("#viewtoggle button").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
+$("view-graph").hidden = view !== "graph";
+$("view-matrix").hidden = view !== "matrix";
 document.addEventListener("click", hideTip);
+// Graph sizes depend on the drawn width (phone rotation, window resize).
+let resizeTimer = null;
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(render, 150); });
 window.addEventListener("scroll", hideTip, { passive: true });
 function select(alias) {
   selected = alias;
@@ -433,7 +547,8 @@ function render() {
   renderHeader(m);
   renderTiles(m, list);
   renderAlerts(list);
-  renderMatrix(m);
+  renderLegend();
+  if (view === "graph") renderGraph(m); else renderMatrix(m);
   renderNodes(m);
   renderDetail(m);
 }

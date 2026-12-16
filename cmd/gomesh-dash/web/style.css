@@ -82,6 +82,33 @@ h3 { font-size: 14px; margin: 18px 0 8px; }
 .legend { display: flex; gap: 6px 14px; flex-wrap: wrap; font-size: 12px; color: var(--text-secondary); }
 .legend > span { display: inline-flex; align-items: center; gap: 6px; }
 
+.toggle { display: inline-flex; border: 1px solid var(--border); border-radius: 7px; overflow: hidden; }
+.toggle button { font: inherit; font-size: 12px; padding: 3px 12px; border: 0; background: var(--surface-1); color: var(--text-secondary); cursor: pointer; }
+.toggle button + button { border-left: 1px solid var(--border); }
+.toggle button.active { background: var(--surface-2); color: var(--text-primary); font-weight: 600; }
+#matrixlegend { margin: 4px 0 8px; }
+
+/* single-ring graph */
+.graphwrap { max-width: 680px; margin: 0 auto; }
+#graph { width: 100%; height: auto; display: block; }
+#graph text { fill: var(--text-primary); }
+#graph .edge, #graph .node, #graph .hit { vector-effect: non-scaling-stroke; }
+#graph .edge { stroke-width: 2.2; fill: none; transition: opacity .12s; }
+#graph .edge.tcp { stroke: var(--series-1); }
+#graph .edge.quic { stroke: var(--series-2); }
+#graph .edge.circuit { stroke: var(--neutral-mark); stroke-dasharray: 5 4; }
+#graph .edge.oneway { stroke-dasharray: 2 4; }
+#graph .hit { stroke: transparent; stroke-width: 12; fill: none; }
+#graph .node { fill: var(--surface-1); stroke: var(--text-primary); stroke-width: 1.8; cursor: pointer; }
+#graph .node.self { stroke: var(--series-1); stroke-width: 3.5; }
+#graph .node.down { stroke: var(--critical); stroke-width: 2.5; stroke-dasharray: 4 3; }
+#graph .node.nodaemon { fill: var(--surface-2); stroke: var(--neutral-mark); }
+#graph .res { fill: var(--text-primary); }
+#graph.focus .edge, #graph.focus .res { opacity: .1; }
+#graph.focus .edge.hl, #graph.focus .res.hl { opacity: 1; }
+#graph.focus g.nodeg { opacity: .35; }
+#graph.focus g.nodeg.hl { opacity: 1; }
+
 /* connection matrix: row reports about column */
 table.matrix { width: auto; border-collapse: separate; border-spacing: 3px; }
 table.matrix th, table.matrix td { border: 0; padding: 0; }
