@@ -10,12 +10,15 @@ import (
 
 	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/libp2p/go-libp2p/p2p/protocol/holepunch"
+	ma "github.com/multiformats/go-multiaddr"
 )
 
 // How long a fresh outbound node waits for what a daemon has from running
 // for a while: connections to the registry's relays (DCUtR and fwd both
-// start from one) and the hole punching service, which libp2p enables
-// only once identify has shown the node a public address.
+// start from one), the hole punching service, which libp2p enables only
+// once identify has shown the node a public address, and an observed
+// address for each transport its relays connect over (a peer that may
+// not use QUIC with this node punches only to its TCP address).
 var (
 	relayWait = 10 * time.Second
 	punchWait = 10 * time.Second
@@ -58,7 +61,9 @@ func (n *Node) prepareOutbound(ctx context.Context, alias string) {
 	}
 	n.waitUntil(ctx, relayWait, n.relaysConnected)
 	if n.anyRelayConnected() { // DCUtR needs one
-		n.waitUntil(ctx, punchWait, func() bool { return slices.Contains(n.host.Mux().Protocols(), holepunch.Protocol) })
+		n.waitUntil(ctx, punchWait, func() bool {
+			return slices.Contains(n.host.Mux().Protocols(), holepunch.Protocol) && n.observedEachTransport()
+		})
 	}
 	n.upgrades.Do(string(id), func() (any, error) { return nil, n.upgrade(id, false) })
 	if n.bestDirect(id) == nil {
@@ -67,11 +72,39 @@ func (n *Node) prepareOutbound(ctx context.Context, alias string) {
 }
 
 // relaysConnected reports whether every relay in the registry (other than
-// this node) has a direct connection from this node.
+// this node and relays this host has no route to) has a direct connection
+// from this node.
 func (n *Node) relaysConnected() bool {
-	for _, id := range n.registry.Snapshot().Relays() {
-		if id != n.host.ID() && n.bestDirect(id) == nil {
+	r := n.registry.Snapshot()
+	for _, id := range r.Relays() {
+		if id == n.host.ID() || n.bestDirect(id) != nil {
+			continue
+		}
+		alias, _ := r.Alias(id)
+		node, _ := r.Node(alias)
+		if slices.ContainsFunc(endpoints(node), routable) {
 			return false
+		}
+	}
+	return true
+}
+
+// observedEachTransport reports whether this node has a public address
+// for each transport (TCP, QUIC) it holds a direct relay connection over.
+func (n *Node) observedEachTransport() bool {
+	addrs := n.punchAddrs()
+	for _, id := range n.registry.Snapshot().Relays() {
+		for _, c := range n.host.Network().ConnsToPeer(id) {
+			if c.IsClosed() || !isDirect(c) {
+				continue
+			}
+			for _, code := range []int{ma.P_TCP, ma.P_QUIC_V1} {
+				if hasProtocol(c.RemoteMultiaddr(), code) && !slices.ContainsFunc(addrs, func(a string) bool {
+					return hasProtocol(ma.StringCast(a), code)
+				}) {
+					return false
+				}
+			}
 		}
 	}
 	return true

@@ -2,6 +2,7 @@ package underlay
 
 import (
 	"net/netip"
+	"sync"
 
 	"gomesh/internal/registry"
 
@@ -16,6 +17,11 @@ import (
 type Gater struct {
 	Store *registry.Store
 	Self  peer.ID // this node: underlay rules match its tags
+	// Only, if set, maps a peer.ID to a multiaddr protocol code: while an
+	// entry exists, dials to that peer use only addresses with it. The
+	// swarm dials every address it knows for a peer, so this is how one
+	// dial keeps to one transport.
+	Only *sync.Map
 }
 
 var _ connmgr.ConnectionGater = Gater{}
@@ -25,6 +31,13 @@ func (g Gater) InterceptPeerDial(id peer.ID) bool {
 }
 
 func (g Gater) InterceptAddrDial(id peer.ID, addr ma.Multiaddr) bool {
+	if g.Only != nil {
+		if code, ok := g.Only.Load(id); ok {
+			if _, err := addr.ValueForProtocol(code.(int)); err != nil {
+				return false
+			}
+		}
+	}
 	return g.allowPeer(id, addr)
 }
 

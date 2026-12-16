@@ -44,6 +44,7 @@ type Node struct {
 	keyLock         *os.File
 	ownAddrs        hostAddrs // addresses assigned on this host (TUN sources, exit rules)
 	outbound        bool      // StartOutbound: opens sessions, serves none
+	dialOnly        *sync.Map // underlay.Gater.Only: peer.ID → the one transport dials to it may use
 	directDone      chan struct{}
 	observability   telemetry
 	noise           *noise.Transport
@@ -110,12 +111,13 @@ func start(ctx context.Context, config Config, outbound bool) (n *Node, err erro
 		return nil, err
 	}
 	listen := directListeners(self)
+	var dialOnly sync.Map
 	cm, err := connmgr.NewConnManager(64, 96)
 	if err != nil {
 		return nil, err
 	}
 	h, err := libp2p.New(
-		libp2p.Identity(key), libp2p.ConnectionGater(underlay.Gater{Store: store, Self: id}),
+		libp2p.Identity(key), libp2p.ConnectionGater(underlay.Gater{Store: store, Self: id, Only: &dialOnly}),
 		libp2p.Transport(tcp.NewTCPTransport), libp2p.Transport(libp2pquic.NewTransport),
 		libp2p.ConnectionManager(cm), libp2p.EnableRelay(),
 		libp2p.EnableHolePunching(holepunch.DirectDialTimeout(directDialTimeout)),
@@ -127,7 +129,7 @@ func start(ctx context.Context, config Config, outbound bool) (n *Node, err erro
 	}
 	lifetime, cancel := context.WithCancel(ctx)
 	n = &Node{
-		keyLock: keyLock, outbound: outbound,
+		keyLock: keyLock, outbound: outbound, dialOnly: &dialOnly,
 		host: h, noise: transport, forward: newForwardLimits(config.RelayService.Limits), registry: store, config: config, ctx: lifetime, cancel: cancel,
 		maintenanceDone: make(chan struct{}), directDone: make(chan struct{}), relayChanged: make(chan struct{}, 1),
 		failedDials: make(map[peer.ID]time.Time), punchSlots: make(chan struct{}, punchParallel),
