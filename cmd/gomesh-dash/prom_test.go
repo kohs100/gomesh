@@ -101,7 +101,7 @@ func TestPromOutputParses(t *testing.T) {
 		{"gomesh_node_connections", map[string]string{"node": "a", "peer": "c", "transport": "quic"}, 1},
 		{"gomesh_node_reservation", map[string]string{"node": "b", "relay": "a"}, 1},
 		{"gomesh_node_registry_revision", map[string]string{"node": "b"}, 4},
-		{"gomesh_relay_forwarded_bytes_total", map[string]string{"node": "a", "direction": "down"}, 200},
+		{"gomesh_relay_forwarded_bytes_total", map[string]string{"node": "a", "direction": "to_target"}, 200},
 		{"gomesh_dcutr_total", map[string]string{"node": "a", "result": "success"}, 2},
 		{"gomesh_sessions_opened_total", map[string]string{"node": "a", "hops": "1"}, 1},
 		{"gomesh_host_cpu_seconds_total", map[string]string{"node": "a", "mode": "busy"}, 12.5},

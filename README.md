@@ -310,7 +310,7 @@ gomesh-dash -expect-down dsm                   # --nodaemon 호스트는 응답�
   - 메시: `gomesh_node_up`, `gomesh_node_metrics_up`, `gomesh_node_info{version,relay,tags}`, `gomesh_node_registry_revision`, `gomesh_node_connections{peer,mode,transport}`, `gomesh_node_reservation{relay}`, `gomesh_node_active_sessions{hops}`, `gomesh_sessions_opened_total{hops}`, `gomesh_dcutr_total`·`gomesh_fwd_punch_total{result}`, `gomesh_relay_*`, `gomesh_service_active_sessions{service}`, `gomesh_process_*`
   - 호스트(`gomesh_host_*`): CPU 시간 카운터(`mode=busy|idle`)와 load, 메모리·swap, OOM kill, 파일시스템 크기·사용·여유, NIC·디스크 바이트 카운터와 I/O 시간, md degraded·sync, ZFS 풀 상태·용량·단편화와 장치별 오류
   - 카운터는 노드 데몬이 재시작하면 0부터 다시 셈(`rate()`가 처리). `-expect-down` 노드는 `gomesh_node_up`을 내지 않음
-  - Prometheus는 같은 호스트에서 `127.0.0.1:8090/metrics`를 수집(Host 검사는 페이지와 같음)
+  - Prometheus는 같은 호스트에서 `127.0.0.1:8090/metrics`를 수집(Host 검사는 페이지와 같음). 지표별 의미와 쿼리 예시는 [docs/metrics.md](docs/metrics.md)
 - `/?once`는 스트리밍 없이 한 번만 그림(인쇄, 스크린샷), `/?node=<alias>`는 그 노드 상세를, `/?view=graph|matrix`는 연결 보기를 정함. API: `/api/snapshot`, `/api/events`(SSE)
 
 ## 경로 선택
@@ -368,6 +368,7 @@ go run ./e2e/gmtest stop                     # -keep으로 남긴 메시 정리 
 ## 문서
 - [docs/spec.md](docs/spec.md): 설계와 결정 사항 (보안·신뢰 모델, 세션 프로토콜, 경로 선택, fwd, 탐색)
 - [docs/control.md](docs/control.md): control socket 프로토콜 (CLI, 대시보드 같은 로컬 도구용)
+- [docs/metrics.md](docs/metrics.md): 대시보드 출력 (`/metrics` 지표 목록과 의미, `/api/snapshot`, Prometheus 수집, 쿼리·경보 예시)
 - [docs/measurements.md](docs/measurements.md): 설계 근거가 된 PoC 실측 (연결 선택, DCUtR, fwd 처리량, NAT 유휴 만료). 측정 도구는 `poc/`
 - [docs/road-not-taken.md](docs/road-not-taken.md): 검토했지만 채택하지 않았거나 미룬 선택지와 그 이유
 

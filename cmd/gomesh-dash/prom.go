@@ -226,8 +226,10 @@ func renderStatus(p *promWriter, node string, st *promStatus, alias func(string)
 	if st.Relay != nil {
 		p.add("gomesh_relay_active_sessions", "gauge", "Sessions a relay is forwarding.", float64(st.Relay.Active), "node", node)
 		p.add("gomesh_relay_pending_sessions", "gauge", "Sessions a relay is setting up.", float64(st.Relay.Pending), "node", node)
-		for i, dir := range []string{"up", "down"} {
-			p.add("gomesh_relay_forwarded_bytes_total", "counter", "Bytes a relay forwarded; up is from the session's opener toward its target.", float64(st.Relay.Bytes[i]), "node", node, "direction", dir)
+		// Counted as written: [0] into the stream from the session's
+		// opener (replies), [1] into the stream toward its target.
+		for i, dir := range []string{"to_opener", "to_target"} {
+			p.add("gomesh_relay_forwarded_bytes_total", "counter", "Bytes a relay forwarded, by which end of the session they went to.", float64(st.Relay.Bytes[i]), "node", node, "direction", dir)
 		}
 	}
 }
