@@ -1,0 +1,94 @@
+# Prometheus alert rules for gomesh-dash /metrics (scrape job="gomesh").
+# Criteria follow docs/metrics.md section 7.
+#   prometheus.yml:  rule_files: [/etc/prometheus/rules/*.yml]
+#   check:           promtool check rules prometheus-rules.yml
+# Without an Alertmanager the alerts show only in Prometheus /alerts and as the ALERTS series
+# (the Overview dashboard lists them).
+groups:
+  - name: gomesh-dash
+    rules:
+      - alert: GomeshDashDown
+        expr: up{job="gomesh"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations: {summary: "gomesh-dash (127.0.0.1:3010) is not answering scrapes"}
+      - alert: GomeshDashPollFailing
+        expr: gomesh_dash_poll_ok == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations: {summary: "gomesh-dash cannot read the local daemon (daemon down or control socket permission)"}
+      - alert: GomeshDashPollStale
+        expr: time() - gomesh_dash_poll_timestamp_seconds > 120
+        labels: {severity: critical}
+        annotations: {summary: "gomesh-dash has not completed a poll for {{ $value | humanizeDuration }}"}
+
+  - name: gomesh-nodes
+    rules:
+      - alert: GomeshNodeDown
+        expr: gomesh_node_up == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.node }}: daemon not responding"}
+      - alert: GomeshNodeMetricsDown
+        expr: gomesh_node_up == 1 and on (node) gomesh_node_metrics_up == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.node }}: status OK but metrics not readable (rule missing or old build)"}
+      - alert: GomeshRegistryRevisionBehind
+        expr: gomesh_node_registry_revision < on () group_left () gomesh_registry_revision
+        for: 15m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.node }}: registry revision {{ $value }} is behind the dashboard node"}
+      - alert: GomeshVersionMismatch
+        expr: count(count by (version) (gomesh_node_info{version!=""})) > 1
+        for: 1h
+        labels: {severity: info}
+        annotations: {summary: "{{ $value }} different daemon builds across nodes"}
+      - alert: GomeshHostSampleStale
+        expr: time() - gomesh_host_sample_timestamp_seconds > 120
+        for: 2m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.node }}: host sampler stopped ({{ $value | humanizeDuration }} old)"}
+      - alert: GomeshHostCollectionErrors
+        expr: gomesh_host_collection_errors > 0
+        for: 15m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.node }}: {{ $value }} host collection item(s) failing"}
+
+  - name: gomesh-host
+    rules:
+      - alert: GomeshFilesystemUsageHigh
+        expr: |
+          gomesh_host_filesystem_used_bytes
+            / (gomesh_host_filesystem_used_bytes + gomesh_host_filesystem_avail_bytes) > 0.8
+        for: 15m
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.node }} {{ $labels.mount }}: {{ $value | humanizePercentage }} used"}
+      - alert: GomeshFilesystemUsageCritical
+        expr: |
+          gomesh_host_filesystem_used_bytes
+            / (gomesh_host_filesystem_used_bytes + gomesh_host_filesystem_avail_bytes) > 0.9
+        for: 15m
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.node }} {{ $labels.mount }}: {{ $value | humanizePercentage }} used"}
+      - alert: GomeshFilesystemFillingUp
+        expr: predict_linear(gomesh_host_filesystem_avail_bytes[1d], 7 * 86400) < 0
+        for: 1h
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.node }} {{ $labels.mount }}: predicted full within 7 days"}
+      - alert: GomeshZfsPoolUnhealthy
+        expr: gomesh_host_zfs_pool_healthy == 0
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.node }} zpool {{ $labels.pool }}: {{ $labels.health }}"}
+      - alert: GomeshZfsDeviceErrors
+        expr: gomesh_host_zfs_device_errors > 0
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.node }} zpool {{ $labels.pool }} {{ $labels.device }}: {{ $value }} {{ $labels.kind }} errors"}
+      - alert: GomeshMdDegraded
+        expr: gomesh_host_md_degraded == 1
+        labels: {severity: critical}
+        annotations: {summary: "{{ $labels.node }} {{ $labels.array }} ({{ $labels.level }}) degraded"}
+      - alert: GomeshOomKill
+        expr: increase(gomesh_host_oom_kills_total[15m]) > 0
+        labels: {severity: warning}
+        annotations: {summary: "{{ $labels.node }}: OOM killer fired"}

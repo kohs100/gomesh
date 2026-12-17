@@ -250,3 +250,26 @@ time() - gomesh_host_sample_timestamp_seconds > 120
 ```
 
 Grafana 변수 예시: `label_values(gomesh_node_info, node)`(노드 선택), `label_values(gomesh_host_filesystem_size_bytes{node="$node"}, mount)`.
+
+## 8. 경보 규칙과 Grafana 대시보드 (`deploy/monitoring/`)
+
+7절의 경보와 패널을 그대로 쓸 수 있게 만든 파일. 수집 job 이름은 `gomesh`로 가정함.
+
+| 파일 | 넣는 곳 | 내용 |
+|---|---|---|
+| `prometheus-rules.yml` | `rule_files`에 포함 (예: `/etc/prometheus/rules/`) | 7절 경보 16개. `severity`는 `critical`/`warning`/`info` |
+| `grafana/datasource.yaml` | `/etc/grafana/provisioning/datasources/` | Prometheus 데이터 소스, uid `prometheus`. `url`은 자기 Prometheus로 |
+| `grafana/dashboards.yaml` | `/etc/grafana/provisioning/dashboards/` | `/etc/grafana/dashboards/gomesh`의 JSON을 `gomesh` 폴더로 |
+| `gen_dashboards.py` | 실행 | 대시보드 JSON 두 개를 만듦 |
+
+```
+python3 deploy/monitoring/gen_dashboards.py -o /etc/grafana/dashboards/gomesh \
+    --nodes aws-jp,conoha,hwhs,oci --default-node oci
+```
+
+- `--nodes`: 연결·reservation 행렬의 열 순서(registry alias). 빠진 노드도 표시는 됨. `--default-node`: Host 대시보드에서 처음 고를 노드
+- **gomesh / Overview**: 폴링 상태, 경보 목록, 노드 표(상태·CPU·메모리·가장 찬 파일시스템·load·버전), 응답 이력, direct 연결 행렬, reservation 행렬, hole punch 성공률, 세션·릴레이, 노드별 CPU·메모리·load·NIC, 파일시스템 표(7일 뒤 여유 예측), ZFS·md
+- **gomesh / Host** (`/d/gomesh-host?var-node=<alias>`): 노드 하나의 CPU, load, 메모리, 데몬 프로세스, 서비스 세션, OOM, 파일시스템, NIC(docker 브리지 제외), 디스크, ZFS·md
+- provisioning된 대시보드는 UI에서 저장되지 않음. 스크립트를 고치고 다시 실행하면 Grafana가 30초 안에 반영
+- Alertmanager가 없으면 경보는 Prometheus `/alerts`와 `ALERTS` 시계열(Overview 상단)에만 보임
+- Prometheus를 새로 띄운 뒤 하루 동안은 `predict_linear(...[1d])`의 값이 의미 없음(파일시스템 예측, `GomeshFilesystemFillingUp`)

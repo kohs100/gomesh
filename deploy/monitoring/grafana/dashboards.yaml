@@ -1,0 +1,13 @@
+# Grafana dashboard provisioning: /etc/grafana/provisioning/dashboards/
+# Files are written by gen_dashboards.py -o /etc/grafana/dashboards/gomesh
+apiVersion: 1
+providers:
+  - name: gomesh
+    folder: gomesh
+    folderUid: gomesh
+    type: file
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /etc/grafana/dashboards/gomesh

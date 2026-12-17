@@ -1,0 +1,16 @@
+# Grafana data source provisioning: /etc/grafana/provisioning/datasources/
+# The dashboards refer to uid "prometheus". If a data source named "Prometheus" already exists with another uid,
+# Grafana fails to start ("data source not found"): start once with the deleteDatasources block, then remove it.
+apiVersion: 1
+# deleteDatasources:
+#   - name: Prometheus
+#     orgId: 1
+datasources:
+  - name: Prometheus
+    uid: prometheus
+    type: prometheus
+    access: proxy
+    url: http://127.0.0.1:9090   # your Prometheus
+    isDefault: true
+    jsonData:
+      timeInterval: 15s   # gomesh-dash polls every 15s; keeps $__rate_interval >= 4 samples
