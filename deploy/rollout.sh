@@ -2,6 +2,9 @@
 # Build gomesh from this checkout and roll it out over ssh, one host at a
 # time: upload, keep the old binary as gomesh.prev, restart the daemon,
 # check it, and roll back and stop at the first host that fails.
+# Daemon hosts also get the dashboard binary, /opt/gomesh/bin/gomesh-dash
+# (previous one kept as gomesh-dash.prev); nothing is started or restarted
+# for it, a running dashboard keeps its old binary until restarted.
 #
 #   deploy/rollout.sh [--force] [--hosts FILE] [host ...]
 #
@@ -82,12 +85,27 @@ upload() { # host cmd < file
 	fi
 }
 
-build() { # goarch -> path
-	local out=$work/gomesh-$1
+build() { # goarch [command] -> path
+	local cmd=${2:-gomesh}
+	local out=$work/$cmd-$1
 	if [ ! -f "$out" ]; then
-		(cd "$root" && GOOS=linux GOARCH=$1 CGO_ENABLED=0 go build -trimpath -o "$out" ./cmd/gomesh)
+		(cd "$root" && GOOS=linux GOARCH=$1 CGO_ENABLED=0 go build -trimpath -o "$out" "./cmd/$cmd")
 	fi
 	echo "$out"
+}
+
+# Put the dashboard binary on a daemon host if it differs. Independent of
+# the daemon's restart, so open sessions do not hold it back.
+dash_binary() { # host arch
+	local host=$1 file want have dbin=/opt/gomesh/bin/gomesh-dash
+	file=$(build "$2" gomesh-dash)
+	want=$(sha256sum "$file" | cut -d' ' -f1)
+	have=$(remote "$host" "sha256sum $dbin 2>/dev/null | cut -d' ' -f1" || true)
+	if [ "$have" = "$want" ] && [ $force = 0 ]; then
+		return
+	fi
+	upload "$host" "bin=$dbin; cat > \$bin.new && chmod 0755 \$bin.new && { [ ! -e \$bin ] || cp -p \$bin \$bin.prev; } && mv \$bin.new \$bin" <"$file"
+	echo "$host: gomesh-dash ${want:0:12} installed"
 }
 
 commit=$(git -C "$root" describe --always --dirty)
@@ -115,6 +133,9 @@ for host in "${order[@]}"; do
 	aarch64 | arm64) arch=arm64 ;;
 	*) echo "$host: unsupported architecture" >&2; exit 1 ;;
 	esac
+	if [ "$m" != nodaemon ]; then
+		dash_binary "$host" "$arch"
+	fi
 	file=$(build "$arch")
 	want=$(sha256sum "$file" | cut -d' ' -f1)
 	have=$(remote "$host" "sha256sum $bin 2>/dev/null | cut -d' ' -f1" || true)
