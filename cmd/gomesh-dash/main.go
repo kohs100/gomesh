@@ -77,6 +77,7 @@ func run(ctx context.Context, listen, socket string, interval time.Duration, hos
 	mux.Handle("GET /", http.FileServerFS(web))
 	mux.HandleFunc("GET /api/snapshot", d.serveSnapshot)
 	mux.HandleFunc("GET /api/events", d.serveEvents)
+	mux.HandleFunc("GET /metrics", d.serveMetrics)
 	server := &http.Server{Handler: hostGuard(allowed, mux), ReadHeaderTimeout: 10 * time.Second}
 	go d.poll(ctx)
 	go func() {
@@ -190,6 +191,7 @@ type dashboard struct {
 	noDaemon []string
 	mu       sync.Mutex
 	latest   []byte
+	last     *snapshot // for /metrics
 	history  map[string]*series
 	clients  map[chan []byte]struct{}
 }
@@ -307,6 +309,7 @@ func (d *dashboard) publish(s snapshot) {
 		return
 	}
 	d.latest = data
+	d.last = &s
 	for client := range d.clients {
 		select {
 		case client <- data:

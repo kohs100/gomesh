@@ -71,6 +71,9 @@ func collect(now time.Time, prev counters) (Host, counters) {
 	}
 	if data, err := os.ReadFile("/proc/stat"); err == nil {
 		next.cpuTotal, next.cpuIdle = parseStat(data)
+		// /proc/stat counts in USER_HZ, 100 on every Linux architecture.
+		h.CPU.BusySeconds = float64(next.cpuTotal-next.cpuIdle) / 100
+		h.CPU.IdleSeconds = float64(next.cpuIdle) / 100
 		if elapsed > 0 && next.cpuTotal > prev.cpuTotal {
 			busy := float64(next.cpuTotal-prev.cpuTotal) - float64(next.cpuIdle-prev.cpuIdle)
 			h.CPU.Util = max(0, busy/float64(next.cpuTotal-prev.cpuTotal))
@@ -124,7 +127,7 @@ func collect(now time.Time, prev counters) (Host, counters) {
 			if !ok {
 				continue
 			}
-			d := Disk{Name: name}
+			d := Disk{Name: name, ReadBytes: cur[0] * 512, WriteBytes: cur[1] * 512, BusySeconds: float64(cur[2]) / 1000}
 			if label, err := os.ReadFile(filepath.Join("/sys/block", name, "dm/name")); err == nil {
 				d.Label = strings.TrimSpace(string(label))
 			}

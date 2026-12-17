@@ -305,7 +305,12 @@ gomesh-dash -expect-down dsm                   # --nodaemon 호스트는 응답�
 - **오버레이 주소에 열지 않음**: 그 포트에 닿는 누구나 모든 노드의 metrics를 보게 되어 metrics 규칙이 무의미해짐. 보는 기기에서 직접 띄우거나 `ssh -L`로 붙음
 - 기본은 localhost만. Host 헤더가 localhost 계열이 아니면 거부함(DNS rebinding 방어). 다른 이름으로 붙어야 하면 `-allow-host`
 - 화면: 요약, 경보(디스크 80/90%, ZFS·md 이상, 응답 없는 노드, registry revision 뒤처짐, 버전 차이, 릴레이 세션 한도), 연결(단일 링 그래프와 매트릭스 토글), 노드 표(CPU 1시간 추이), 노드 상세(파일시스템, md, ZFS 장치 트리, NIC, 디스크 I/O, 연결, reservation, 서비스, 경유 세션)
-- 이력은 메모리에만 1시간치(CPU, 메모리). 재시작하면 사라짐
+- 이력은 메모리에만 1시간치(CPU, 메모리). 재시작하면 사라짐. 긴 이력과 경보는 `/metrics`를 Prometheus로 수집
+- `/metrics`: 마지막 폴링 결과를 Prometheus 텍스트 형식으로 냄(수집 요청마다 노드를 다시 조회하지 않음). 모든 지표에 `node` 레이블
+  - 메시: `gomesh_node_up`, `gomesh_node_metrics_up`, `gomesh_node_info{version,relay,tags}`, `gomesh_node_registry_revision`, `gomesh_node_connections{peer,mode,transport}`, `gomesh_node_reservation{relay}`, `gomesh_node_active_sessions{hops}`, `gomesh_sessions_opened_total{hops}`, `gomesh_dcutr_total`·`gomesh_fwd_punch_total{result}`, `gomesh_relay_*`, `gomesh_service_active_sessions{service}`, `gomesh_process_*`
+  - 호스트(`gomesh_host_*`): CPU 시간 카운터(`mode=busy|idle`)와 load, 메모리·swap, OOM kill, 파일시스템 크기·사용·여유, NIC·디스크 바이트 카운터와 I/O 시간, md degraded·sync, ZFS 풀 상태·용량·단편화와 장치별 오류
+  - 카운터는 노드 데몬이 재시작하면 0부터 다시 셈(`rate()`가 처리). `-expect-down` 노드는 `gomesh_node_up`을 내지 않음
+  - Prometheus는 같은 호스트에서 `127.0.0.1:8090/metrics`를 수집(Host 검사는 페이지와 같음)
 - `/?once`는 스트리밍 없이 한 번만 그림(인쇄, 스크린샷), `/?node=<alias>`는 그 노드 상세를, `/?view=graph|matrix`는 연결 보기를 정함. API: `/api/snapshot`, `/api/events`(SSE)
 
 ## 경로 선택

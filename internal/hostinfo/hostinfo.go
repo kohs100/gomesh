@@ -38,10 +38,14 @@ type Host struct {
 }
 
 type CPU struct {
-	Model string     `json:"model,omitempty"`
-	Count int        `json:"count"`
-	Util  float64    `json:"utilization"` // 0..1 over the last interval
-	Load  [3]float64 `json:"load_average"`
+	Model string  `json:"model,omitempty"`
+	Count int     `json:"count"`
+	Util  float64 `json:"utilization"` // 0..1 over the last interval
+	// Cumulative CPU time since boot, summed over all CPUs; idle includes
+	// iowait. For rate() in a time-series store.
+	BusySeconds float64    `json:"busy_seconds"`
+	IdleSeconds float64    `json:"idle_seconds"`
+	Load        [3]float64 `json:"load_average"`
 }
 
 type Memory struct {
@@ -78,6 +82,10 @@ type Disk struct {
 	ReadRate  float64 `json:"read_bytes_per_second"`
 	WriteRate float64 `json:"write_bytes_per_second"`
 	Busy      float64 `json:"busy"` // 0..1, share of the interval with I/O in flight
+	// Cumulative since boot.
+	ReadBytes   uint64  `json:"read_bytes"`
+	WriteBytes  uint64  `json:"write_bytes"`
+	BusySeconds float64 `json:"busy_seconds"` // time with I/O in flight
 }
 
 type MDArray struct {
